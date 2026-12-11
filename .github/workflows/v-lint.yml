@@ -1,7 +1,7 @@
 name: V Lint
 
 env:
-  VJOBS: '1'
+  VJOBS: "1"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
