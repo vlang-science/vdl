@@ -1,7 +1,7 @@
 module main
 
 import vdl.frame
-import vdl.io.codecs as vdlio
+import vdl.io
 import vdl.lazy
 import vdl.series
 
@@ -21,14 +21,14 @@ fn main() {
 	]) or { panic(err) }
 
 	// Arrow IPC file round-trip
-	arrow_bytes := vdlio.to_arrow_file(df) or { panic(err) }
-	arrow_df := vdlio.from_arrow_file(arrow_bytes) or { panic(err) }
+	arrow_bytes := io.to_arrow_file(df) or { panic(err) }
+	arrow_df := io.from_arrow_file(arrow_bytes) or { panic(err) }
 
 	// Parquet (Zstd + RLE Dictionary) round-trip
-	pq_bytes := vdlio.to_parquet(arrow_df, compression: .zstd, encoding: .rle_dictionary) or {
+	pq_bytes := io.to_parquet(arrow_df, compression: .zstd, encoding: .rle_dictionary) or {
 		panic(err)
 	}
-	pq_df := vdlio.from_parquet(pq_bytes) or { panic(err) }
+	pq_df := io.from_parquet(pq_bytes) or { panic(err) }
 
 	// Lazy query with predicate pushdown & projection pruning
 	query := lazy.scan(pq_df)

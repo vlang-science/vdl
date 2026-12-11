@@ -5,8 +5,9 @@
       LSB-first `ValidityBitmap`
 - [x] `frame/`: `Schema`, `DataFrame` (`select`, `drop`, `with_column`, `filter`, `sort`,
       `group_by` `sum`/`mean`/`min`/`max`/`count`, hash `inner`/`left` `join`)
-- [x] `io/codecs/`: Bounded CSV & JSONL, Apache Arrow IPC Stream/File (`ARROW1`), Parquet subset
-      (`PAR1`, Thrift compact, `PLAIN`/`RLE_DICTIONARY`, `UNCOMPRESSED`/`SNAPPY`/`ZSTD`)
+- [x] `io/`: Bounded CSV & JSONL, Apache Arrow IPC Stream/File (`ARROW1`), Parquet subset
+      (`PAR1`, Thrift compact, `PLAIN`/`RLE_DICTIONARY`, `UNCOMPRESSED`/`SNAPPY`/`ZSTD`) via
+      primary `vdl.io` (with `vdl.io.codecs` compatibility alias)
 - [x] `lazy/`: `LazyFrame` logical plan (`Scan -> Filter -> Project -> Aggregate -> Limit`) with
       predicate pushdown, projection pruning, and `explain()`
 - [x] `interop/` & `vector/`: `vlib/x/dataframe` bridge, `vsl.la.Matrix[f64]` / `[]f64`, optional

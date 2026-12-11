@@ -36,7 +36,7 @@ jobs:
         with:
           persist-credentials: false
           repository: vlang-science/vsl
-          ref: v0.2.0-beta.6
+          ref: v0.2.0-beta.7
           path: vsl
 
       - name: Audit public documentation
@@ -48,7 +48,7 @@ jobs:
       - name: Setup V
         uses: vlang/setup-v@39e85ebb450a46c4411a8c23f3fd241e354bdc62
         with:
-          version: 60dc7622e6bc12996707172281b0e2dc8ee8445a
+          version: 3937500f7bc4abea4366b3b7608c4ecf332444cb
 
       - name: Setup V modules
         run: |

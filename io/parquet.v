@@ -1,4 +1,4 @@
-module codecs
+module io
 
 import compress.snappy
 import compress.zstd

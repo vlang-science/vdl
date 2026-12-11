@@ -4,5 +4,5 @@ Module {
 	version: '0.1.0'
 	license: 'MIT'
 	repo_url: 'https://github.com/vlang-science/vdl'
-	dependencies: ['vsl@v0.2.0-beta.6']
+	dependencies: ['vsl@v0.2.0-beta.7']
 }

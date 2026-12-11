@@ -1,8 +1,8 @@
 # VDL Parquet Subset Specification
 
-`vdl.io.codecs` implements a self-contained binary Parquet reader and writer (`to_parquet`,
-`from_parquet`, `write_parquet`, `read_parquet`) using genuine `PAR1` magic bytes and Apache
-Thrift `TCompactProtocol` metadata.
+`vdl.io` (`vdl.io.codecs` compatibility alias) implements a self-contained binary Parquet reader and
+writer (`to_parquet`, `from_parquet`, `write_parquet`, `read_parquet`) using genuine `PAR1` magic
+bytes and Apache Thrift `TCompactProtocol` metadata.
 
 ## Supported Subset
 

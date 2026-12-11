@@ -47,7 +47,7 @@ if [[ ${stats_mode} -eq 1 ]]; then
 fi
 
 if [[ ${examples_only} -eq 0 ]]; then
-    packages=(series frame io/codecs lazy interop vector)
+    packages=(series frame io lazy interop vector)
     cd "${VMODULES_PARENT}"
     for pkg in "${packages[@]}"; do
         echo "==> Testing ./${VDL_DIRNAME}/${pkg}"

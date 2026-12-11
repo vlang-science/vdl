@@ -52,7 +52,7 @@ v install https://github.com/vlang-science/vsl
 |---|---|
 | `vdl.series` | Contiguous `f64`, `i64`, `string`, `bool` columns with LSB-first Arrow/Parquet `ValidityBitmap`, `cast`, `take`, `slice`, `sort_indices`, and `vsl.la` / `vsl.stats` reductions (`sum`, `mean`, `min`, `max`, `summarize`). |
 | `vdl.frame` | Schema-validated `DataFrame` with `select`, `drop`, `with_column`, zero-alloc `RowView` `filter`, `sort`, `group_by` (`sum`, `mean`, `min`, `max`, `count`), and hash `inner`/`left` `join`. |
-| `vdl.io.codecs` | Bounded CSV (`vlib/encoding/csv`) & JSONL (`vlib/x/json2`) readers/writers, Apache Arrow IPC Stream & File (`ARROW1` + FlatBuffers), and documented Parquet subset (`PAR1` + Thrift Compact + `PLAIN`/`RLE_DICTIONARY` + `UNCOMPRESSED`/`SNAPPY`/`ZSTD`). |
+| `vdl.io` | Bounded CSV (`vlib/encoding/csv`) & JSONL (`vlib/x/json2`) readers/writers, Apache Arrow IPC Stream & File (`ARROW1` + FlatBuffers), and documented Parquet subset (`PAR1` + Thrift Compact + `PLAIN`/`RLE_DICTIONARY` + `UNCOMPRESSED`/`SNAPPY`/`ZSTD`). (`vdl.io.codecs` retained as a compatibility alias.) |
 | `vdl.lazy` | `LazyFrame` query builder (`Scan -> Filter -> Project -> Aggregate -> Limit`) with predicate pushdown, top-down projection pruning, and `explain()`. |
 | `vdl.interop` | Bidirectional `vlib/x/dataframe` conversions, `vsl.la.Matrix[f64]` / `[]f64` bridges, and optional `-d vdl_vtl` `vtl.Tensor[f64]` bridge. |
 | `vdl.vector` | `VectorTable` cosine & L2 similarity search (`vsl.la` dot/norm) paired with typed DataFrame metadata filtering for RAG and scientific retrieval. |
@@ -63,12 +63,12 @@ v install https://github.com/vlang-science/vsl
 module main
 
 import vdl.frame
-import vdl.io.codecs as vdlio
+import vdl.io
 import vdl.lazy
 
 fn main() {
 	csv_text := 'id,region,score\n1,us,42.5\n2,eu,\n3,us,88.0\n'
-	df := vdlio.from_csv(csv_text) or { panic(err) }
+	df := io.from_csv(csv_text) or { panic(err) }
 
 	res := lazy.scan(df)
 		.filter(lazy.is_not_null(lazy.col('score')))
@@ -84,7 +84,7 @@ fn main() {
 
 ## Parquet Subset Contract
 
-`vdl.io.codecs` implements a verified, bounds-checked subset of Apache Parquet
+`vdl.io` implements a verified, bounds-checked subset of Apache Parquet
 (`docs/PARQUET_SUBSET.md`):
 - `PAR1` leading and trailing magic + Apache Thrift `TCompactProtocol` metadata
 - Flat `REQUIRED` and `OPTIONAL` columns (`BOOLEAN`, `INT64`, `DOUBLE`, `BYTE_ARRAY`/`UTF8`)

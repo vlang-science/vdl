@@ -1,6 +1,6 @@
 # VDL Examples
 
-Runnable end-to-end programs demonstrating `vdl` packages (`series`, `frame`, `io/codecs`, `lazy`,
+Runnable end-to-end programs demonstrating `vdl` packages (`series`, `frame`, `io`, `lazy`,
 `interop`, `vector`).
 
 1. **`dataframe_etl/`** — CSV ingestion with type inference and nulls, left join, `group_by`
