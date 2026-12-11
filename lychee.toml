@@ -1,0 +1,14 @@
+# Link checking for public documentation. Pending org discussions and
+# not-yet-published portal docs are excluded until those targets go live.
+exclude = [
+  '^https://github\.com/orgs/vlang-science/discussions$',
+  '^https://vlang-science\.github\.io/vdl/$',
+]
+
+timeout = 30
+max_retries = 5
+retry_wait_time = 10
+
+[hosts."github.com"]
+concurrency = 1
+request_interval = "1s"

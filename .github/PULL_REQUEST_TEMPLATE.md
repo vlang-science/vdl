@@ -13,7 +13,8 @@ Closes #
 - [ ] Changes fit into canonical modules documented in `AGENTS.md` and `docs/ARCHITECTURE.md`.
 - [ ] `v.mod` preserves acyclic ecosystem dependencies (`['vsl@v0.2.0-beta.6']`).
 - [ ] Untrusted I/O inputs (CSV, JSONL, Arrow IPC, Parquet) validate bounds without panics.
-- [ ] Numeric/linear algebra primitives reuse `vsl.la` and `vsl.stats` without duplicating compute engines.
+- [ ] Numeric/linear algebra primitives reuse `vsl.la` and `vsl.stats` without duplicating
+  compute engines.
 
 ## Verification Checklist
 - [ ] `v fmt -verify` passes on changed `.v` files
