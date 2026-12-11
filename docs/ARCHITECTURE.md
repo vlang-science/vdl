@@ -12,7 +12,7 @@ of `vlang-science/vdl`.
        vlang-science/vsl (vsl.la, vsl.stats)
                  │
                  ▼
-       vlang-science/vdl (dependencies: ['vsl@v0.2.0-beta.6'])
+       vlang-science/vdl (dependencies: ['vsl@v0.2.0-beta.7'])
     ┌──────┬─────┴──────┬───────┬────────┐
     ▼      ▼            ▼       ▼        ▼
   series/ frame/       io/    lazy/   interop/ + vector/
@@ -32,9 +32,10 @@ of `vlang-science/vdl`.
   LSB-first `ValidityBitmap` (fast-path zero-allocation when non-null).
 - **`frame/`**: Schema-validated columnar `DataFrame` with `RowView`, relational `select`/`drop`/
   `filter`/`sort`/`group_by`/`join`.
-- **`io/codecs/` (`vdl.io.codecs`)**: Bounded CSV & JSONL codecs, Apache Arrow IPC Stream/File
-  (`docs/ARROW_IPC.md`), and documented Parquet subset (`docs/PARQUET_SUBSET.md`), placed under
-  `io/codecs` to avoid V C-backend `io__` symbol collision with `vlib/io`.
+- **`io/` (`vdl.io`)**: Bounded CSV & JSONL codecs, Apache Arrow IPC Stream/File
+  (`docs/ARROW_IPC.md`), and documented Parquet subset (`docs/PARQUET_SUBSET.md`). Enabled as a
+  first-class `module io` package once upstream `vlang/v#33823` was resolved in `vlang/v#33865`;
+  `io/codecs/` (`vdl.io.codecs`) remains as a thin backwards-compatible alias for `v0.1.0` callers.
 - **`lazy/`**: Logical query AST (`Scan`, `Filter`, `Project`, `Aggregate`, `Limit`) optimized with
   predicate pushdown (including key-only pushdown across `Aggregate`, blocked at `Limit`) and
   top-down projection pruning.

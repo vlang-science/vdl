@@ -7,7 +7,7 @@
 
 `vlang-science/vdl` provides typed columnar analytics, binary columnar serialization, lazy query
 optimization, and metadata-paired vector retrieval in V `0.5.3` while respecting the Vlang Science
-ecosystem DAG (`vdl` depends on `vsl@v0.2.0-beta.6`, never duplicates `vsl.la`/`vsl.stats`, and
+ecosystem DAG (`vdl` depends on `vsl@v0.2.0-beta.7`, never duplicates `vsl.la`/`vsl.stats`, and
 keeps `vtl` optional).
 
 ## Decisions
@@ -20,12 +20,14 @@ keeps `vtl` optional).
   when `null_count == 0`).
 - Numeric reductions reuse `vsl.la.vector_sum_accurate` and `vsl.stats.summarize_with_policy`.
 
-### 2. Codec Package Placement at `io/codecs/` (`vdl.io.codecs`)
-- In V `0.5.3`, the C backend mangles module symbols by the trailing package identifier (`io__`).
-  Naming a user package `module io` (`vdl/io`) collides with `vlib/io` (pulled in by `os`,
-  `encoding.csv`, and `compress.zstd`), producing `unknown type name 'io__BufferedReader'`.
-- Placing CSV, JSONL, Arrow IPC, and Parquet codecs in `io/codecs/` (`import vdl.io.codecs`)
-  eliminates the C symbol collision cleanly without duplicating stdlib codecs.
+### 2. Primary Codec Package at `io/` (`vdl.io`) + Compatibility Alias (`vdl.io.codecs`)
+- Initially in V `0.5.3` (`60dc762`), naming a submodule `module io` (`vdl/io`) collided with
+  `vlib/io` (`unknown type name 'io__Reader'` / `'io__BufferedReader'`, tracked in
+  `vlang/v#33823`), so `v0.1.0` placed codecs under `io/codecs/` (`import vdl.io.codecs`).
+- Upstream `vlang/v#33865` resolved the submodule-shadowing bug in the V driver, allowing `vdl.io`
+  (`io/`, `module io`) to serve directly as the canonical, idiomatic codec package for CSV, JSONL,
+  Arrow IPC, and Parquet while keeping `io/codecs/` (`vdl.io.codecs`) as a zero-duplication
+  compatibility shim for `v0.1.0` callers.
 
 ### 3. Self-Contained Arrow IPC & Documented Parquet Subset
 - `arrow_ipc.v` + `flatbuf.v` implement canonical Arrow IPC Stream and File (`ARROW1` magic,

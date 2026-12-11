@@ -5,7 +5,7 @@ import strings
 import time
 import x.dataframe as xdf
 import vdl.frame
-import vdl.io.codecs as vdlio
+import vdl.io
 import vdl.lazy
 import vdl.series
 import vdl.vector
@@ -49,7 +49,7 @@ fn main() {
 	df := generate_synthetic_df(nrows) or { panic(err) }
 
 	// Warm-up outside timing loops
-	_ = vdlio.from_csv(generate_synthetic_csv(1000)) or { panic(err) }
+	_ = io.from_csv(generate_synthetic_csv(1000)) or { panic(err) }
 	_ = lazy.scan(df.head(1000))
 		.filter(lazy.gt(lazy.col('score'), lazy.lit_f64(100.0)))
 		.group_by_agg(['region'], [frame.AggSpec{
@@ -60,7 +60,7 @@ fn main() {
 
 	// 1. VDL CSV Scan (100k rows)
 	sw_csv := time.new_stopwatch()
-	df_csv := vdlio.from_csv(csv_text) or { panic(err) }
+	df_csv := io.from_csv(csv_text) or { panic(err) }
 	csv_ms := f64(sw_csv.elapsed().nanoseconds()) / 1e6
 
 	// 2. vlib/x/dataframe CSV Scan (100k rows) for baseline comparison
@@ -96,14 +96,14 @@ fn main() {
 
 	// 4. Arrow IPC File round-trip (100k rows)
 	sw_arrow := time.new_stopwatch()
-	arrow_bytes := vdlio.to_arrow_file(df) or { panic(err) }
-	arrow_rt := vdlio.from_arrow_file(arrow_bytes) or { panic(err) }
+	arrow_bytes := io.to_arrow_file(df) or { panic(err) }
+	arrow_rt := io.from_arrow_file(arrow_bytes) or { panic(err) }
 	arrow_ms := f64(sw_arrow.elapsed().nanoseconds()) / 1e6
 
 	// 5. Parquet Zstd + RLE Dictionary round-trip (100k rows)
 	sw_pq := time.new_stopwatch()
-	pq_bytes := vdlio.to_parquet(df, compression: .zstd, encoding: .rle_dictionary) or { panic(err) }
-	pq_rt := vdlio.from_parquet(pq_bytes) or { panic(err) }
+	pq_bytes := io.to_parquet(df, compression: .zstd, encoding: .rle_dictionary) or { panic(err) }
+	pq_rt := io.from_parquet(pq_bytes) or { panic(err) }
 	pq_ms := f64(sw_pq.elapsed().nanoseconds()) / 1e6
 
 	// 6. VectorTable Cosine Top-10 over 10k x 64-dim embeddings

@@ -1,7 +1,8 @@
 # VDL Apache Arrow IPC Specification
 
-`vdl.io.codecs` implements canonical Apache Arrow IPC Stream and File (Feather v2) serialization
-using a Pure-V FlatBuffers binary builder/reader (`io/codecs/flatbuf.v`) and 8-byte aligned buffers.
+`vdl.io` (`vdl.io.codecs` compatibility alias) implements canonical Apache Arrow IPC Stream and
+File (Feather v2) serialization using a Pure-V FlatBuffers binary builder/reader (`io/flatbuf.v`)
+and 8-byte aligned buffers.
 
 ## Wire Format
 

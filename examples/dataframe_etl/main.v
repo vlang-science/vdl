@@ -1,12 +1,12 @@
 module main
 
 import vdl.frame
-import vdl.io.codecs as vdlio
+import vdl.io
 import vdl.series
 
 fn main() {
 	csv_data := 'emp_id,dept,salary,active\n101,eng,140000.0,true\n102,eng,155000.0,true\n103,sales,,true\n104,sales,110000.0,false\n105,ops,95000.0,true\n'
-	employees := vdlio.from_csv(csv_data) or { panic(err) }
+	employees := io.from_csv(csv_data) or { panic(err) }
 
 	depts := frame.new([
 		series.new_string('dept', ['eng', 'sales']),
@@ -37,7 +37,7 @@ fn main() {
 	println('=== Department Salary Summary ===')
 	println(summary.pretty(10))
 
-	jsonl := vdlio.to_jsonl(summary) or { panic(err) }
+	jsonl := io.to_jsonl(summary) or { panic(err) }
 	println('=== Summary JSONL ===')
 	print(jsonl)
 }

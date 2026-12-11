@@ -1,4 +1,4 @@
-module codecs
+module io
 
 import encoding.csv
 import os
