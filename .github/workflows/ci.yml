@@ -20,8 +20,62 @@ on:
       - main
 
 jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_code: ${{ steps.filter.outputs.run_code }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Classify changed paths
+        id: filter
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "run_code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+          else
+            base="${{ github.event.before }}"
+          fi
+          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            echo "run_code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mapfile -t changed_files < <(git diff --name-only "$base" HEAD)
+          if [ "${#changed_files[@]}" -eq 0 ]; then
+            echo "run_code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          run_code=false
+          for file in "${changed_files[@]}"; do
+            case "$file" in
+              .github/workflows/ci.yml|bin/test|v.mod)
+                run_code=true
+                break
+                ;;
+              *.md|*.yml|*.yaml)
+                ;;
+              *)
+                run_code=true
+                break
+                ;;
+            esac
+          done
+          echo "run_code=${run_code}" >> "$GITHUB_OUTPUT"
+
   test-linux:
     name: Test (${{ matrix.os }} ${{ matrix.mode }})
+    needs: [changes]
+    if: ${{ needs.changes.outputs.run_code == 'true' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -77,17 +131,24 @@ jobs:
     name: CI Gate
     if: always()
     needs:
+      - changes
       - test-linux
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Evaluate CI gate
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
           TESTS_RESULT: ${{ needs.test-linux.result }}
+          RUN_CODE: ${{ needs.changes.outputs.run_code }}
         run: |
           set -euo pipefail
-          if [ "$TESTS_RESULT" != "success" ]; then
-            echo "Required CI job did not succeed: $TESTS_RESULT"
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "Required changes job did not succeed: $CHANGES_RESULT"
+            exit 1
+          fi
+          if [ "$RUN_CODE" = "true" ] && [ "$TESTS_RESULT" != "success" ]; then
+            echo "Required code CI job did not succeed: $TESTS_RESULT"
             exit 1
           fi
           echo "CI Gate passed."

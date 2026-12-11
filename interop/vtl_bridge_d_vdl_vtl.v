@@ -4,6 +4,11 @@ import vtl
 import vdl.frame
 import vdl.series
 
+// vtl_bridge_enabled reports whether optional VTL tensor interop (`-d vdl_vtl`) is compiled in.
+pub fn vtl_bridge_enabled() bool {
+	return true
+}
+
 // to_vtl_tensor converts selected dense numeric columns of `df` into a 2D `vtl.Tensor[f64]`
 // when compiled with `-d vdl_vtl`.
 pub fn to_vtl_tensor(df frame.DataFrame, cols []string) !&vtl.Tensor[f64] {

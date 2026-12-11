@@ -31,6 +31,14 @@ jobs:
           persist-credentials: false
           path: vdl
 
+      - name: Checkout VSL dependency
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          repository: vlang-science/vsl
+          ref: v0.2.0-beta.6
+          path: vsl
+
       - name: Audit public documentation
         run: python3 vdl/tools/audit_public_docs.py --root vdl --summary
 
@@ -42,25 +50,26 @@ jobs:
         with:
           version: 60dc7622e6bc12996707172281b0e2dc8ee8445a
 
-      - name: Setup VDL module
+      - name: Setup V modules
         run: |
-          mkdir -p ~/.vmodules
-          cp -a ./vdl ~/.vmodules/vdl
+          mkdir -p "$HOME/.vmodules"
+          cp -a ./vdl "$HOME/.vmodules/vdl"
+          cp -a ./vsl "$HOME/.vmodules/vsl"
 
       - name: Check V formatting
         run: |
-          mapfile -t v_files < <(git -C ~/.vmodules/vdl ls-files '*.v')
+          mapfile -t v_files < <(git -C "$HOME/.vmodules/vdl" ls-files '*.v')
           for i in "${!v_files[@]}"; do
             v_files[i]="./vdl/${v_files[i]}"
           done
-          cd ~/.vmodules
+          cd "$HOME/.vmodules"
           v -no-parallel fmt -verify "${v_files[@]}"
 
       - name: Check Markdown
         run: |
-          mapfile -t md_files < <(git -C ~/.vmodules/vdl ls-files '*.md')
+          mapfile -t md_files < <(git -C "$HOME/.vmodules/vdl" ls-files '*.md')
           for i in "${!md_files[@]}"; do
             md_files[i]="./vdl/${md_files[i]}"
           done
-          cd ~/.vmodules
+          cd "$HOME/.vmodules"
           v -no-parallel check-md -hide-warnings "${md_files[@]}"

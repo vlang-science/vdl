@@ -2,6 +2,7 @@ export const VDL_DANGER_CONFIG = {
 	repoName: 'vlang-science/vdl',
 	knownTopLevelDirs: [
 		'.github',
+		'assets',
 		'benchmarks',
 		'bin',
 		'docs',

@@ -1,4 +1,31 @@
-# VDL — The V Data Library
+<div align="center">
+  <p>
+    <img
+        width="188"
+        height="188"
+        src="assets/vdl-logo.svg"
+        alt="VDL data engineering logo"
+    >
+  </p>
+  <h1>VDL — The V Data Library</h1>
+
+[Vlang Science](https://github.com/vlang-science) |
+[vlang.io](https://vlang.io) |
+[Portal](https://vlang-science.github.io/vdl/) |
+[Architecture](./docs/ARCHITECTURE.md) |
+[Parquet Subset](./docs/PARQUET_SUBSET.md) |
+[Roadmap](./ROADMAP.md) |
+[Examples](./examples/) |
+[Benchmarks](./benchmarks/RESULTS.md) |
+[Contributing](CONTRIBUTING.md)
+
+[![VDL CI][cibadge]][ciurl]
+[![V Lint][lintbadge]][linturl]
+[![Danger PR Policy][dangerbadge]][dangerurl]
+[![MegaLinter][mlbadge]][mlurl]
+[![License: MIT][licensebadge]][licenseurl]
+
+</div>
 
 Typed columnar `Series` and `DataFrame`s, bounded CSV & JSONL I/O, Apache Arrow IPC Stream/File,
 Parquet subset (`UNCOMPRESSED` / `SNAPPY` / `ZSTD` + `PLAIN` / `RLE_DICTIONARY`), a lazy query
@@ -67,7 +94,9 @@ fn main() {
 ## Examples & Benchmarks
 
 - Examples: `examples/dataframe_etl`, `examples/arrow_parquet_lazy`, `examples/rag_vector_interop`
-- Benchmarks (`-prod`, `taskset -c 0`): `python3 benchmarks/run_benchmarks.py`
+- Benchmarks (`-prod`, `taskset -c 0`): [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md)
+  (`python3 benchmarks/run_benchmarks.py`)
+- PNG logo asset: [`assets/vdl-logo.png`](assets/vdl-logo.png)
 
 ## Verification
 
@@ -81,3 +110,14 @@ node --test .github/danger/dangerfile.test.mjs
 ## License
 
 MIT — see [`LICENSE`](LICENSE).
+
+[cibadge]: https://github.com/vlang-science/vdl/actions/workflows/ci.yml/badge.svg
+[ciurl]: https://github.com/vlang-science/vdl/actions/workflows/ci.yml
+[lintbadge]: https://github.com/vlang-science/vdl/actions/workflows/v-lint.yml/badge.svg
+[linturl]: https://github.com/vlang-science/vdl/actions/workflows/v-lint.yml
+[dangerbadge]: https://github.com/vlang-science/vdl/actions/workflows/danger.yml/badge.svg
+[dangerurl]: https://github.com/vlang-science/vdl/actions/workflows/danger.yml
+[mlbadge]: https://github.com/vlang-science/vdl/actions/workflows/mega-linter.yml/badge.svg
+[mlurl]: https://github.com/vlang-science/vdl/actions/workflows/mega-linter.yml
+[licensebadge]: https://img.shields.io/badge/License-MIT-blue.svg
+[licenseurl]: LICENSE

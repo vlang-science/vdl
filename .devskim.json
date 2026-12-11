@@ -1,0 +1,9 @@
+{
+  "Globs": [
+    "**/.git/**",
+    "**/bin/**",
+    "**/examples/**",
+    "**/megalinter-reports/**",
+    "**/*megalinter_file_names_cspell.txt"
+  ]
+}

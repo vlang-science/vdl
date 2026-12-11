@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="vdl-title vdl-desc">
+  <title id="vdl-title">VDL — The V Data Library</title>
+  <desc id="vdl-desc">Official V emblem framed inside a rounded columnar DataFrame table with Arrow-style vector dataflow arrow and column nodes in amber, teal, and sky cyan on a transparent background.</desc>
+  <defs>
+    <linearGradient id="vdl-v-left" x1="15%" y1="5%" x2="75%" y2="95%">
+      <stop offset="0%" stop-color="#6998D4"/>
+      <stop offset="100%" stop-color="#4A79B8"/>
+    </linearGradient>
+    <linearGradient id="vdl-v-right" x1="85%" y1="5%" x2="25%" y2="95%">
+      <stop offset="0%" stop-color="#516E94"/>
+      <stop offset="100%" stop-color="#3B5373"/>
+    </linearGradient>
+    <linearGradient id="vdl-amber" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="vdl-teal" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#0D9488"/>
+    </linearGradient>
+    <linearGradient id="vdl-cyan" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="vdl-frame" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="50%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="vdl-flow" gradientUnits="userSpaceOnUse" x1="76" y1="304" x2="454" y2="304">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="52%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="vdl-header-line" gradientUnits="userSpaceOnUse" x1="76" y1="138" x2="436" y2="138">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="50%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+
+    <!-- Knockout on V where front horizontal vector dataflow arrow weaves across -->
+    <mask id="vdl-v-knockout" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect width="512" height="512" fill="white"/>
+      <line x1="70" y1="304" x2="424" y2="304" stroke="black" stroke-width="29" stroke-linecap="round"/>
+      <polygon points="458,304 404,274 404,334" fill="black" stroke="black" stroke-width="10" stroke-linejoin="round"/>
+    </mask>
+
+    <!-- Knockout on back DataFrame column dividers & header rule behind V -->
+    <mask id="vdl-back-knockout" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect width="512" height="512" fill="white"/>
+      <g transform="translate(124, 132) scale(0.53)" fill="black" stroke="black" stroke-width="20" stroke-linejoin="round">
+        <path d="M 318.422 453.543 L 463.705 49.541 C 466.168 42.689 462.285 37.693 455.037 38.392 L 340.786 49.398 C 333.539 50.097 325.71 56.246 323.316 63.121 L 188.843 449.216 C 186.447 456.091 190.414 461.673 197.695 461.673 L 308.901 461.673 C 312.541 461.673 316.497 458.893 317.729 455.466 L 318.422 453.543 Z"/>
+        <path d="M 44.963 38.392 L 159.214 49.398 C 166.461 50.097 174.298 56.243 176.704 63.115 L 314.022 455.448 C 315.224 458.885 313.245 461.673 309.604 461.673 L 197.695 461.673 C 190.414 461.673 182.502 456.111 180.038 449.259 L 36.295 49.541 C 33.832 42.689 37.715 37.693 44.963 38.392 Z"/>
+      </g>
+    </mask>
+
+    <!-- Knockout on right side of frame where arrowhead exits cleanly -->
+    <mask id="vdl-frame-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect width="512" height="512" fill="white"/>
+      <polygon points="462,304 402,270 402,338" fill="black" stroke="black" stroke-width="10" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+
+  <!-- 1. Columnar DataFrame grid lines behind V -->
+  <g mask="url(#vdl-back-knockout)" fill="none" stroke-linecap="round">
+    <line x1="76" y1="138" x2="436" y2="138" stroke="url(#vdl-header-line)" stroke-width="11" opacity="0.62"/>
+    <line x1="196" y1="76" x2="196" y2="436" stroke="#7B93B2" stroke-width="7.5" stroke-dasharray="10 10" opacity="0.50"/>
+    <line x1="316" y1="76" x2="316" y2="436" stroke="#7B93B2" stroke-width="7.5" stroke-dasharray="10 10" opacity="0.50"/>
+    <line x1="88" y1="224" x2="424" y2="224" stroke="#7B93B2" stroke-width="6.5" stroke-dasharray="8 9" opacity="0.38"/>
+    <line x1="88" y1="382" x2="424" y2="382" stroke="#7B93B2" stroke-width="6.5" stroke-dasharray="8 9" opacity="0.38"/>
+  </g>
+
+  <!-- 2. Outer Rounded Columnar DataFrame Frame -->
+  <rect x="76" y="74" width="360" height="364" rx="40" fill="none" stroke="url(#vdl-frame)" stroke-width="18" stroke-linejoin="round" mask="url(#vdl-frame-mask)"/>
+
+  <!-- 3. Official V emblem -->
+  <g mask="url(#vdl-v-knockout)">
+    <g transform="translate(124, 132) scale(0.53)">
+      <path d="M 318.422 453.543 L 463.705 49.541 C 466.168 42.689 462.285 37.693 455.037 38.392 L 340.786 49.398 C 333.539 50.097 325.71 56.246 323.316 63.121 L 188.843 449.216 C 186.447 456.091 190.414 461.673 197.695 461.673 L 308.901 461.673 C 312.541 461.673 316.497 458.893 317.729 455.466 L 318.422 453.543 Z" fill="url(#vdl-v-right)"/>
+      <path d="M 244.0 278.0 L 258.5 268.0 L 323.5 453.0 L 309.0 461.673 L 300.0 456.0 Z" fill="#1E2D40" opacity="0.28"/>
+      <path d="M 44.963 38.392 L 159.214 49.398 C 166.461 50.097 174.298 56.243 176.704 63.115 L 314.022 455.448 C 315.224 458.885 313.245 461.673 309.604 461.673 L 197.695 461.673 C 190.414 461.673 182.502 456.111 180.038 449.259 L 36.295 49.541 C 33.832 42.689 37.715 37.693 44.963 38.392 Z" fill="url(#vdl-v-left)"/>
+    </g>
+  </g>
+
+  <!-- 4. Foreground Arrow-style Vector Dataflow Stream -->
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <line x1="76" y1="304" x2="416" y2="304" stroke="url(#vdl-flow)" stroke-width="15"/>
+    <polygon points="456,304 406,276 406,332" fill="url(#vdl-cyan)"/>
+  </g>
+
+  <!-- 5. Column Header & Vector Batch Nodes -->
+  <g>
+    <circle cx="144" cy="74" r="16" fill="url(#vdl-amber)"/>
+    <circle cx="144" cy="74" r="6" fill="#FFFFFF" opacity="0.92"/>
+    <circle cx="256" cy="74" r="16" fill="url(#vdl-teal)"/>
+    <circle cx="256" cy="74" r="6" fill="#FFFFFF" opacity="0.92"/>
+    <circle cx="368" cy="74" r="16" fill="url(#vdl-cyan)"/>
+    <circle cx="368" cy="74" r="6" fill="#FFFFFF" opacity="0.92"/>
+    <circle cx="76" cy="304" r="14" fill="url(#vdl-amber)"/>
+    <circle cx="76" cy="304" r="5.2" fill="#FFFFFF" opacity="0.92"/>
+    <circle cx="196" cy="304" r="11.5" fill="url(#vdl-teal)"/>
+    <circle cx="196" cy="304" r="4.3" fill="#FFFFFF" opacity="0.92"/>
+    <circle cx="316" cy="304" r="11.5" fill="url(#vdl-cyan)"/>
+    <circle cx="316" cy="304" r="4.3" fill="#FFFFFF" opacity="0.92"/>
+  </g>
+</svg>

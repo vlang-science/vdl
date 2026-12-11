@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you use VDL in your research or software, please cite it using this metadata."
+title: "VDL — The V Data Library"
+type: software
+authors:
+  - family-names: "Tello"
+    given-names: "Ulises Jeremias"
+    alias: "ulises-jeremias"
+  - name: "Vlang Science Contributors"
+version: 0.1.0
+date-released: 2026-12-11
+license: MIT
+repository-code: "https://github.com/vlang-science/vdl"
+url: "https://vlang-science.github.io/vdl/"
+keywords:
+  - vlang
+  - dataframe
+  - arrow
+  - parquet
+  - query-optimizer
+  - vector-search
