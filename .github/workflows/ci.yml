@@ -1,0 +1,93 @@
+name: VDL Continuous Integration
+
+permissions:
+  contents: read
+
+env:
+  VJOBS: "1"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  test-linux:
+    name: Test (${{ matrix.os }} ${{ matrix.mode }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            mode: default
+            flags: ""
+          - os: ubuntu-24.04
+            mode: prod
+            flags: "--prod"
+    steps:
+      - name: Checkout VDL
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          path: vdl
+
+      - name: Checkout VSL dependency
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          repository: vlang-science/vsl
+          ref: v0.2.0-beta.6
+          path: vsl
+
+      - name: Setup V
+        uses: vlang/setup-v@39e85ebb450a46c4411a8c23f3fd241e354bdc62
+        with:
+          version: 60dc7622e6bc12996707172281b0e2dc8ee8445a
+
+      - name: Setup V modules
+        run: |
+          mkdir -p "$HOME/.vmodules"
+          mv ./vdl "$HOME/.vmodules/vdl"
+          mv ./vsl "$HOME/.vmodules/vsl"
+
+      - name: Run sequential package tests and examples
+        run: |
+          cd "$HOME/.vmodules"
+          "$HOME/.vmodules/vdl/bin/test" ${{ matrix.flags }}
+
+      - name: Run benchmark smoke
+        if: matrix.mode == 'prod'
+        run: |
+          cd "$HOME/.vmodules"
+          v -no-parallel -cc gcc -prod -cflags -fno-lto -o /tmp/vdl_bench ./vdl/benchmarks/vdl_bench.v
+          /tmp/vdl_bench
+          rm -f /tmp/vdl_bench
+
+  ci-gate:
+    name: CI Gate
+    if: always()
+    needs:
+      - test-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate CI gate
+        env:
+          TESTS_RESULT: ${{ needs.test-linux.result }}
+        run: |
+          set -euo pipefail
+          if [ "$TESTS_RESULT" != "success" ]; then
+            echo "Required CI job did not succeed: $TESTS_RESULT"
+            exit 1
+          fi
+          echo "CI Gate passed."

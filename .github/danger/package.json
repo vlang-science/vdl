@@ -1,0 +1,8 @@
+{
+  "name": "vdl-danger-checks",
+  "private": true,
+  "description": "Fork-safe Danger.js PR policy checks for vlang-science/vdl",
+  "dependencies": {
+    "danger": "14.1.0"
+  }
+}

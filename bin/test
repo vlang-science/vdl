@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Sequential single-package test and example runner for vdl (workstation & CI memory safe).
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VDL_ROOT="$(dirname "${SCRIPT_DIR}")"
+VMODULES_PARENT="$(dirname "${VDL_ROOT}")"
+VDL_DIRNAME="$(basename "${VDL_ROOT}")"
+
+prod_mode=0
+stats_mode=0
+skip_examples=0
+examples_only=0
+
+for arg in "$@"; do
+    case "${arg}" in
+        --prod) prod_mode=1 ;;
+        --stats) stats_mode=1 ;;
+        --skip-examples) skip_examples=1 ;;
+        --examples-only) examples_only=1 ;;
+        -h|--help)
+            echo "Usage: bin/test [--prod] [--stats] [--skip-examples] [--examples-only]"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: ${arg}" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [[ ${examples_only} -eq 1 && ${skip_examples} -eq 1 ]]; then
+    echo "Error: --examples-only cannot be combined with --skip-examples" >&2
+    exit 2
+fi
+
+flags=(-no-parallel -cc gcc)
+if [[ ${prod_mode} -eq 1 ]]; then
+    flags+=(-prod)
+    if [[ "$(uname -s)" == "Linux" ]]; then
+        flags+=(-cflags -fno-lto)
+    fi
+fi
+if [[ ${stats_mode} -eq 1 ]]; then
+    flags+=(-stats)
+fi
+
+if [[ ${examples_only} -eq 0 ]]; then
+    packages=(series frame io/codecs lazy interop vector)
+    cd "${VMODULES_PARENT}"
+    for pkg in "${packages[@]}"; do
+        echo "==> Testing ./${VDL_DIRNAME}/${pkg}"
+        VJOBS=1 v "${flags[@]}" test "./${VDL_DIRNAME}/${pkg}"
+    done
+    find "${VDL_ROOT}" -type f \( -name '*_test' -o -name '*_test.exe' \) -delete
+    echo "All VDL package tests passed."
+fi
+
+if [[ ${skip_examples} -eq 0 ]]; then
+    cd "${VMODULES_PARENT}"
+    while IFS= read -r -d '' file; do
+        echo "==> Compiling & running example: ${file}"
+        out_bin="${file}.bin"
+        VJOBS=1 v "${flags[@]}" -o "${out_bin}" "${file}"
+        "${out_bin}" > /dev/null
+        rm -f "${out_bin}"
+    done < <(find "${VDL_ROOT}/examples" -type f -name 'main.v' -print0 | sort -z)
+    echo "All VDL examples compiled and ran cleanly."
+fi

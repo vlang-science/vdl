@@ -1,0 +1,122 @@
+module frame
+
+import math
+import vdl.series
+
+fn build_sample_df() !DataFrame {
+	dept := series.new_string('dept', ['eng', 'sales', 'eng', 'sales', 'ops'])
+	salary := series.new_f64_nullable('salary', [100.0, 80.0, 120.0, 0.0, 90.0], [
+		true,
+		true,
+		true,
+		false,
+		true,
+	])!
+	active := series.new_bool('active', [true, true, false, true, true])
+	id := series.new_i64('id', [i64(1), 2, 3, 4, 5])
+	return new([id, dept, salary, active])
+}
+
+fn test_dataframe_basic_ops() {
+	df := build_sample_df()!
+	assert df.height() == 5
+	assert df.width() == 4
+	h, w := df.shape()
+	assert h == 5 && w == 4
+	assert df.column_names() == ['id', 'dept', 'salary', 'active']
+
+	proj := df.select(['dept', 'salary'])!
+	assert proj.width() == 2
+	assert proj.height() == 5
+
+	dropped := df.drop(['active'])!
+	assert dropped.column_names() == ['id', 'dept', 'salary']
+
+	with_bonus := df.with_column(series.new_f64('bonus', [10.0, 5.0, 12.0, 0.0, 9.0]))!
+	assert with_bonus.has_column('bonus')
+
+	filtered := df.filter(fn (r RowView) bool {
+		return !r.is_null('salary') && (r.get_f64('salary') or { 0.0 }) >= 100.0
+	})!
+	assert filtered.height() == 2
+	assert filtered.column('id')!.get_i64(0)! == 1
+	assert filtered.column('id')!.get_i64(1)! == 3
+}
+
+fn test_dataframe_sort_and_group_by() {
+	df := build_sample_df()!
+	sorted := df.sort('salary', false)!
+	// Null salary (id=4) must sort last even in descending order.
+	assert sorted.column('id')!.get_i64(0)! == 3
+	assert sorted.column('id')!.get_i64(4)! == 4
+
+	gb := df.group_by(['dept'], [
+		AggSpec{
+			column: 'salary'
+			op:     .sum
+		},
+		AggSpec{
+			column: 'salary'
+			op:     .mean
+		},
+		AggSpec{
+			column: 'salary'
+			op:     .min
+		},
+		AggSpec{
+			column: 'salary'
+			op:     .max
+		},
+		AggSpec{
+			column: 'salary'
+			op:     .count
+		},
+	])!
+	assert gb.height() == 3
+	assert gb.column('dept')!.get_string(0)! == 'eng'
+	assert math.abs(gb.column('salary_sum')!.get_f64(0)! - 220.0) < 1e-12
+	assert math.abs(gb.column('salary_mean')!.get_f64(0)! - 110.0) < 1e-12
+	assert gb.column('salary_min')!.get_f64(0)! == 100.0
+	assert gb.column('salary_max')!.get_f64(0)! == 120.0
+	assert gb.column('salary_count')!.get_i64(0)! == 2
+	// sales has 1 valid salary (80.0) and 1 null
+	assert gb.column('salary_count')!.get_i64(1)! == 1
+	assert math.abs(gb.column('salary_sum')!.get_f64(1)! - 80.0) < 1e-12
+}
+
+fn test_dataframe_inner_and_left_join() {
+	left_df := new([
+		series.new_i64_nullable('user_id', [i64(1), 2, 0, 4], [true, true, false, true])!,
+		series.new_string('name', ['alice', 'bob', 'anon', 'dave']),
+	])!
+	right_df := new([
+		series.new_i64('user_id', [i64(2), 1, 2]),
+		series.new_string('name', ['B', 'A', 'B2']),
+		series.new_f64('score', [9.5, 8.0, 7.5]),
+	])!
+
+	inner := left_df.join(right_df, 'user_id', how: .inner)!
+	assert inner.height() == 3
+	assert inner.has_column('name_right')
+	assert inner.column('name')!.get_string(0)! == 'alice'
+	assert inner.column('score')!.get_f64(0)! == 8.0
+
+	left_joined := left_df.join(right_df, 'user_id', how: .left)!
+	assert left_joined.height() == 5
+	// Row 3 (anon, null user_id) and row 4 (dave, user_id=4) have null score.
+	assert left_joined.column('score')!.is_null(3)
+	assert left_joined.column('score')!.is_null(4)
+	assert !left_joined.column('score')!.is_null(0)
+}
+
+fn test_dataframe_error_paths() {
+	bad := new([
+		series.new_i64('a', [i64(1), 2]),
+		series.new_i64('b', [i64(1)]),
+	]) or {
+		assert err.msg().contains('rows')
+		return
+	}
+	_ = bad
+	assert false
+}

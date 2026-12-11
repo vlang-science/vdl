@@ -1,0 +1,88 @@
+module series
+
+import math
+
+fn test_validity_bitmap_all_valid_and_nulls() {
+	mut b := ValidityBitmap.all_valid(10)!
+	assert b.len == 10
+	assert b.null_count() == 0
+	assert !b.has_nulls()
+	assert b.is_valid(9)
+
+	b.set_valid(3, false)!
+	b.set_valid(9, false)!
+	assert b.has_nulls()
+	assert b.null_count() == 2
+	assert b.is_null(3)
+	assert b.is_null(9)
+	assert b.is_valid(0)
+
+	raw := b.to_bytes()
+	assert raw.len == 2
+	assert (raw[0] & (1 << 3)) == 0
+	assert (raw[1] & (1 << 1)) == 0
+
+	b2 := ValidityBitmap.from_bytes(raw, 10)!
+	assert b2.null_count() == 2
+	assert b2.is_null(3)
+	assert b2.is_null(9)
+	assert b2.is_valid(8)
+}
+
+fn test_validity_bitmap_negative_and_oob_errors() {
+	ValidityBitmap.all_valid(-1) or {
+		assert err.msg().contains('non-negative')
+		return
+	}
+	assert false
+}
+
+fn test_nullable_series_access_and_stats() {
+	s := new_f64_nullable('score', [10.0, 0.0, 20.0, 30.0], [true, false, true, true])!
+	assert s.len() == 4
+	assert s.count() == 3
+	assert s.null_count() == 1
+	assert s.is_null(1)
+	assert s.get_f64(0)! == 10.0
+	assert s.get_as_string(1, 'NULL')! == 'NULL'
+
+	assert math.abs(s.sum()! - 60.0) < 1e-12
+	assert math.abs(s.mean()! - 20.0) < 1e-12
+	assert s.min()! == 10.0
+	assert s.max()! == 30.0
+
+	filled := s.fill_null_f64(20.0)!
+	assert filled.null_count() == 0
+	assert math.abs(filled.sum()! - 80.0) < 1e-12
+}
+
+fn test_series_null_get_fails() {
+	s := new_i64_nullable('id', [i64(1), 0], [true, false])!
+	s.get_i64(1) or {
+		assert err.msg().contains('null')
+		return
+	}
+	assert false
+}
+
+fn test_series_cast_slice_take_sort() {
+	s := new_string_nullable('vals', ['10', 'bad', '2', ''], [true, true, true, false])!
+	sl := s.slice(0, 3)!
+	assert sl.len() == 3
+
+	taken := s.take([2, -1, 0])!
+	assert taken.get_string(0)! == '2'
+	assert taken.is_null(1)
+	assert taken.get_string(2)! == '10'
+
+	nums := new_i64_nullable('n', [i64(30), 0, 10, 20], [true, false, true, true])!
+	asc_idx := nums.sort_indices(true)
+	assert asc_idx == [2, 3, 0, 1]
+	desc_idx := nums.sort_indices(false)
+	assert desc_idx == [0, 3, 2, 1]
+
+	b := new_bool('flag', [true, false, true])
+	f := b.cast(.f64)!
+	assert f.get_f64(0)! == 1.0
+	assert f.get_f64(1)! == 0.0
+}

@@ -1,0 +1,66 @@
+name: V Lint
+
+env:
+  VJOBS: '1'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: V Lint Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout VDL
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          path: vdl
+
+      - name: Audit public documentation
+        run: python3 vdl/tools/audit_public_docs.py --root vdl --summary
+
+      - name: Check test runner syntax
+        run: bash -n vdl/bin/test
+
+      - name: Setup V
+        uses: vlang/setup-v@39e85ebb450a46c4411a8c23f3fd241e354bdc62
+        with:
+          version: 60dc7622e6bc12996707172281b0e2dc8ee8445a
+
+      - name: Setup VDL module
+        run: |
+          mkdir -p ~/.vmodules
+          cp -a ./vdl ~/.vmodules/vdl
+
+      - name: Check V formatting
+        run: |
+          mapfile -t v_files < <(git -C ~/.vmodules/vdl ls-files '*.v')
+          for i in "${!v_files[@]}"; do
+            v_files[i]="./vdl/${v_files[i]}"
+          done
+          cd ~/.vmodules
+          v -no-parallel fmt -verify "${v_files[@]}"
+
+      - name: Check Markdown
+        run: |
+          mapfile -t md_files < <(git -C ~/.vmodules/vdl ls-files '*.md')
+          for i in "${!md_files[@]}"; do
+            md_files[i]="./vdl/${md_files[i]}"
+          done
+          cd ~/.vmodules
+          v -no-parallel check-md -hide-warnings "${md_files[@]}"

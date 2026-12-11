@@ -1,0 +1,21 @@
+# Compiled binaries and V test artifacts
+*.bin
+*.exe
+*_test
+*_test.exe
+.v/
+v.out
+
+# Node / Danger
+.github/danger/node_modules/
+
+# Python / temp
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# OS / Editor
+.DS_Store
+*.swp
+*.swo
+*~

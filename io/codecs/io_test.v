@@ -1,0 +1,182 @@
+module codecs
+
+import math
+import os
+import vdl.frame
+import vdl.series
+
+fn sample_mixed_df() !frame.DataFrame {
+	n := 20
+	mut ids := []i64{cap: n}
+	mut vals := []f64{cap: n}
+	mut v_valid := []bool{cap: n}
+	mut cats := []string{cap: n}
+	mut c_valid := []bool{cap: n}
+	mut flags := []bool{cap: n}
+	mut f_valid := []bool{cap: n}
+
+	for i in 0 .. n {
+		ids << i64(i + 1)
+		vals << f64(i) * 1.5 + 0.25
+		v_valid << (i % 5 != 0)
+		cats << if i % 3 == 0 {
+			'alpha'
+		} else if i % 3 == 1 {
+			'beta'
+		} else {
+			'gamma'
+		}
+		c_valid << (i != 7)
+		flags << (i % 2 == 0)
+		f_valid << (i != 11)
+	}
+	return frame.new([
+		series.new_i64('id', ids),
+		series.new_f64_nullable('val', vals, v_valid)!,
+		series.new_string_nullable('cat', cats, c_valid)!,
+		series.new_bool_nullable('flag', flags, f_valid)!,
+	])
+}
+
+fn assert_dfs_equal(a frame.DataFrame, b frame.DataFrame) ! {
+	ah, aw := a.shape()
+	bh, bw := b.shape()
+	assert ah == bh && aw == bw
+	assert a.column_names() == b.column_names()
+	for ci in 0 .. a.width() {
+		ca := a.columns[ci]
+		cb := b.columns[ci]
+		assert ca.dtype == cb.dtype
+		assert ca.null_count() == cb.null_count()
+		for r in 0 .. a.height() {
+			assert ca.is_null(r) == cb.is_null(r)
+			if ca.is_null(r) {
+				continue
+			}
+			match ca.dtype {
+				.f64 {
+					assert math.abs(ca.get_f64(r)! - cb.get_f64(r)!) < 1e-12
+				}
+				.i64 {
+					assert ca.get_i64(r)! == cb.get_i64(r)!
+				}
+				.string {
+					assert ca.get_string(r)! == cb.get_string(r)!
+				}
+				.bool {
+					assert ca.get_bool(r)! == cb.get_bool(r)!
+				}
+			}
+		}
+	}
+}
+
+fn test_csv_roundtrip_and_bounds() {
+	csv_text := 'id,score,label,ok\n1,12.5,alpha,true\n2,,beta,false\n3,4.25,NULL,true\n'
+	df := from_csv(csv_text)!
+	assert df.height() == 3
+	assert df.column('id')!.dtype == .i64
+	assert df.column('score')!.dtype == .f64
+	assert df.column('label')!.dtype == .string
+	assert df.column('ok')!.dtype == .bool
+	assert df.column('score')!.is_null(1)
+	assert df.column('label')!.is_null(2)
+
+	out_csv := to_csv(df)!
+	df2 := from_csv(out_csv)!
+	assert_dfs_equal(df, df2)!
+
+	from_csv(csv_text, max_rows: 2) or {
+		assert err.msg().contains('max_rows')
+		return
+	}
+	assert false
+}
+
+fn test_jsonl_roundtrip_and_error() {
+	jsonl := '{"id":1,"name":"alice","score":9.5,"active":true}\n{"id":2,"name":null,"score":7.0,"active":false}\n'
+	df := from_jsonl(jsonl)!
+	assert df.height() == 2
+	assert df.column('id')!.get_i64(0)! == 1
+	assert df.column('name')!.is_null(1)
+	assert math.abs(df.column('score')!.get_f64(0)! - 9.5) < 1e-12
+	assert df.column('active')!.get_bool(1)! == false
+
+	out := to_jsonl(df)!
+	df2 := from_jsonl(out)!
+	assert_dfs_equal(df, df2)!
+
+	from_jsonl('{bad json}\n') or {
+		assert err.msg().contains('invalid JSON')
+		return
+	}
+	assert false
+}
+
+fn test_arrow_ipc_stream_and_file_roundtrip() {
+	df := sample_mixed_df()!
+	stream_bytes := to_arrow_stream(df)!
+	df_stream := from_arrow_stream(stream_bytes)!
+	assert_dfs_equal(df, df_stream)!
+
+	file_bytes := to_arrow_file(df)!
+	assert file_bytes[..6] == 'ARROW1'.bytes()
+	assert file_bytes[file_bytes.len - 6..] == 'ARROW1'.bytes()
+	df_file := from_arrow_file(file_bytes)!
+	assert_dfs_equal(df, df_file)!
+
+	tmp := os.join_path(os.temp_dir(), 'vdl_test_arrow.arrow')
+	defer {
+		os.rm(tmp) or {}
+	}
+	write_arrow_file(df, tmp)!
+	df_disk := read_arrow_file(tmp)!
+	assert_dfs_equal(df, df_disk)!
+}
+
+fn test_arrow_ipc_rejects_corrupt_magic() {
+	from_arrow_file('BADMAG00000000000000000000'.bytes()) or {
+		assert err.msg().contains('ARROW1')
+		return
+	}
+	assert false
+}
+
+fn test_parquet_roundtrip_all_codecs_and_encodings() {
+	df := sample_mixed_df()!
+	for codec in [ParquetCompression.uncompressed, .snappy, .zstd] {
+		for enc in [ParquetEncoding.plain, .rle_dictionary] {
+			raw := to_parquet(df, compression: codec, encoding: enc)!
+			assert raw[..4] == 'PAR1'.bytes()
+			assert raw[raw.len - 4..] == 'PAR1'.bytes()
+			decoded := from_parquet(raw)!
+			assert_dfs_equal(df, decoded)!
+		}
+	}
+
+	tmp := os.join_path(os.temp_dir(), 'vdl_test_snappy.parquet')
+	defer {
+		os.rm(tmp) or {}
+	}
+	write_parquet(df, tmp, compression: .zstd, encoding: .rle_dictionary)!
+	disk_df := read_parquet(tmp)!
+	assert_dfs_equal(df, disk_df)!
+}
+
+fn test_parquet_rejects_corrupt_magic() {
+	from_parquet('BAD112345678PAR1'.bytes()) or {
+		assert err.msg().contains('PAR1')
+		return
+	}
+	assert false
+}
+
+fn test_parquet_all_null_column_with_dictionary_encoding() {
+	df := frame.new([
+		series.new_i64('id', [i64(1), 2, 3]),
+		series.new_string_nullable('empty_str', ['', '', ''], [false, false, false])!,
+	])!
+	raw := to_parquet(df, compression: .snappy, encoding: .rle_dictionary)!
+	decoded := from_parquet(raw)!
+	assert_dfs_equal(df, decoded)!
+}

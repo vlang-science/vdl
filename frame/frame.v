@@ -1,0 +1,723 @@
+module frame
+
+import math
+import strings
+import vdl.series
+
+// Field describes a named, typed column in a DataFrame Schema.
+pub struct Field {
+pub:
+	name     string
+	dtype    series.DType
+	nullable bool
+}
+
+// Schema holds the ordered list of Fields for a DataFrame.
+pub struct Schema {
+pub:
+	fields []Field
+}
+
+// len returns the number of fields in the Schema.
+@[inline]
+pub fn (s Schema) len() int {
+	return s.fields.len
+}
+
+// names returns all field names in schema order.
+pub fn (s Schema) names() []string {
+	mut out := []string{cap: s.fields.len}
+	for f in s.fields {
+		out << f.name
+	}
+	return out
+}
+
+// has_field returns true if a field named `name` exists in the Schema.
+pub fn (s Schema) has_field(name string) bool {
+	for f in s.fields {
+		if f.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// field returns the Field matching `name`, or an error if absent.
+pub fn (s Schema) field(name string) !Field {
+	for f in s.fields {
+		if f.name == name {
+			return f
+		}
+	}
+	return error('frame.Schema.field: unknown column `${name}`')
+}
+
+// str returns a compact human-readable schema representation.
+pub fn (s Schema) str() string {
+	mut parts := []string{cap: s.fields.len}
+	for f in s.fields {
+		null_mark := if f.nullable { '?' } else { '' }
+		parts << '${f.name}: ${f.dtype}${null_mark}'
+	}
+	return 'Schema(' + parts.join(', ') + ')'
+}
+
+// RowView provides zero-allocation read access to a single row in a DataFrame.
+pub struct RowView {
+	df  &DataFrame
+	row int
+}
+
+// is_null returns true if column `name` at this row is null or missing.
+pub fn (r RowView) is_null(name string) bool {
+	idx := r.df.col_index[name] or { return true }
+	return r.df.columns[idx].is_null(r.row)
+}
+
+// get_f64 returns the `f64` value for column `name` at this row.
+pub fn (r RowView) get_f64(name string) !f64 {
+	idx := r.df.col_index[name] or { return error('frame.RowView: unknown column `${name}`') }
+	return r.df.columns[idx].get_f64(r.row)
+}
+
+// get_i64 returns the `i64` value for column `name` at this row.
+pub fn (r RowView) get_i64(name string) !i64 {
+	idx := r.df.col_index[name] or { return error('frame.RowView: unknown column `${name}`') }
+	return r.df.columns[idx].get_i64(r.row)
+}
+
+// get_string returns the `string` value for column `name` at this row.
+pub fn (r RowView) get_string(name string) !string {
+	idx := r.df.col_index[name] or { return error('frame.RowView: unknown column `${name}`') }
+	return r.df.columns[idx].get_string(r.row)
+}
+
+// get_bool returns the `bool` value for column `name` at this row.
+pub fn (r RowView) get_bool(name string) !bool {
+	idx := r.df.col_index[name] or { return error('frame.RowView: unknown column `${name}`') }
+	return r.df.columns[idx].get_bool(r.row)
+}
+
+// AggOp selects the aggregation function for `group_by`.
+pub enum AggOp {
+	sum
+	mean
+	min
+	max
+	count
+}
+
+// str returns the canonical lowercase name of an AggOp.
+pub fn (op AggOp) str() string {
+	return match op {
+		.sum { 'sum' }
+		.mean { 'mean' }
+		.min { 'min' }
+		.max { 'max' }
+		.count { 'count' }
+	}
+}
+
+// AggSpec specifies one aggregation over `column` using `op` with optional `alias`.
+pub struct AggSpec {
+pub:
+	column string
+	op     AggOp
+	alias  string
+}
+
+// output_name returns `alias` if non-empty, otherwise `<column>_<op>`.
+pub fn (a AggSpec) output_name() string {
+	if a.alias.len > 0 {
+		return a.alias
+	}
+	return '${a.column}_${a.op}'
+}
+
+// JoinKind selects the relational join strategy.
+pub enum JoinKind {
+	inner
+	left
+}
+
+// JoinOptions configures DataFrame join behavior.
+@[params]
+pub struct JoinOptions {
+pub:
+	how          JoinKind = .inner
+	right_suffix string   = '_right'
+}
+
+// DataFrame is an immutable-style columnar table backed by typed `series.Series`.
+pub struct DataFrame {
+	col_index map[string]int
+	nrows     int
+pub:
+	columns []series.Series
+}
+
+// new constructs a DataFrame from a non-empty slice of equal-length Series.
+pub fn new(columns []series.Series) !DataFrame {
+	if columns.len == 0 {
+		return error('frame.new: at least one column is required')
+	}
+	mut index := map[string]int{}
+	expected_len := columns[0].len()
+	mut copied := []series.Series{cap: columns.len}
+	for i, col in columns {
+		if col.name.trim_space().len == 0 {
+			return error('frame.new: column at index ${i} has an empty name')
+		}
+		if col.name in index {
+			return error('frame.new: duplicate column `${col.name}`')
+		}
+		if col.len() != expected_len {
+			return error('frame.new: column `${col.name}` has ${col.len()} rows, expected ${expected_len}')
+		}
+		index[col.name] = i
+		copied << col.clone()
+	}
+	return DataFrame{
+		col_index: index
+		nrows:     expected_len
+		columns:   copied
+	}
+}
+
+// empty creates a zero-row DataFrame matching `schema`.
+pub fn empty(schema Schema) !DataFrame {
+	if schema.fields.len == 0 {
+		return error('frame.empty: schema must contain at least one field')
+	}
+	mut cols := []series.Series{cap: schema.fields.len}
+	for f in schema.fields {
+		cols << match f.dtype {
+			.f64 { series.new_f64(f.name, []f64{}) }
+			.i64 { series.new_i64(f.name, []i64{}) }
+			.string { series.new_string(f.name, []string{}) }
+			.bool { series.new_bool(f.name, []bool{}) }
+		}
+	}
+	return new(cols)
+}
+
+// schema returns the Schema inferred from the DataFrame's columns and nullability.
+pub fn (df DataFrame) schema() Schema {
+	mut fields := []Field{cap: df.columns.len}
+	for col in df.columns {
+		fields << Field{
+			name:     col.name
+			dtype:    col.dtype
+			nullable: col.has_nulls()
+		}
+	}
+	return Schema{
+		fields: fields
+	}
+}
+
+// height returns the number of rows in the DataFrame.
+@[inline]
+pub fn (df DataFrame) height() int {
+	return df.nrows
+}
+
+// width returns the number of columns in the DataFrame.
+@[inline]
+pub fn (df DataFrame) width() int {
+	return df.columns.len
+}
+
+// shape returns `(height, width)`.
+@[inline]
+pub fn (df DataFrame) shape() (int, int) {
+	return df.nrows, df.columns.len
+}
+
+// column_names returns the column names in order.
+pub fn (df DataFrame) column_names() []string {
+	mut names := []string{cap: df.columns.len}
+	for col in df.columns {
+		names << col.name
+	}
+	return names
+}
+
+// has_column returns true if `name` exists in the DataFrame.
+@[inline]
+pub fn (df DataFrame) has_column(name string) bool {
+	return name in df.col_index
+}
+
+// column returns a copy of the named Series, or an error if missing.
+pub fn (df DataFrame) column(name string) !series.Series {
+	idx := df.col_index[name] or { return error('frame.DataFrame.column: unknown column `${name}`') }
+	return df.columns[idx].clone()
+}
+
+// column_at returns the Series at positional index `idx`.
+pub fn (df DataFrame) column_at(idx int) !series.Series {
+	if idx < 0 || idx >= df.columns.len {
+		return error('frame.DataFrame.column_at: index ${idx} out of range [0, ${df.columns.len})')
+	}
+	return df.columns[idx].clone()
+}
+
+// slice returns a DataFrame covering `[start .. start + count)`.
+pub fn (df DataFrame) slice(start int, count int) !DataFrame {
+	if start < 0 || count < 0 || start + count > df.nrows {
+		return error('frame.DataFrame.slice: invalid range [${start}, ${start + count}) for nrows=${df.nrows}')
+	}
+	mut cols := []series.Series{cap: df.columns.len}
+	for col in df.columns {
+		cols << col.slice(start, count)!
+	}
+	return DataFrame{
+		col_index: df.col_index.clone()
+		nrows:     count
+		columns:   cols
+	}
+}
+
+// head returns up to the first `n` rows.
+pub fn (df DataFrame) head(n int) DataFrame {
+	if n <= 0 || df.nrows == 0 {
+		return df.slice(0, 0) or { df }
+	}
+	count := if n < df.nrows { n } else { df.nrows }
+	return df.slice(0, count) or { df }
+}
+
+// tail returns up to the last `n` rows.
+pub fn (df DataFrame) tail(n int) DataFrame {
+	if n <= 0 || df.nrows == 0 {
+		return df.slice(0, 0) or { df }
+	}
+	count := if n < df.nrows { n } else { df.nrows }
+	start := df.nrows - count
+	return df.slice(start, count) or { df }
+}
+
+// take gathers rows at `indices` (negative index `< 0` produces nulls across all columns).
+pub fn (df DataFrame) take(indices []int) !DataFrame {
+	mut cols := []series.Series{cap: df.columns.len}
+	for col in df.columns {
+		cols << col.take(indices)!
+	}
+	return DataFrame{
+		col_index: df.col_index.clone()
+		nrows:     indices.len
+		columns:   cols
+	}
+}
+
+// select returns a DataFrame projected onto `names` in the requested order.
+pub fn (df DataFrame) select(names []string) !DataFrame {
+	if names.len == 0 {
+		return error('frame.DataFrame.select: at least one column is required')
+	}
+	mut cols := []series.Series{cap: names.len}
+	for name in names {
+		idx := df.col_index[name] or {
+			return error('frame.DataFrame.select: unknown column `${name}`')
+		}
+		cols << df.columns[idx].clone()
+	}
+	return new(cols)
+}
+
+// drop returns a DataFrame excluding the listed column names.
+pub fn (df DataFrame) drop(names []string) !DataFrame {
+	mut drop_set := map[string]bool{}
+	for name in names {
+		if name !in df.col_index {
+			return error('frame.DataFrame.drop: unknown column `${name}`')
+		}
+		drop_set[name] = true
+	}
+	mut kept := []series.Series{cap: df.columns.len}
+	for col in df.columns {
+		if col.name !in drop_set {
+			kept << col.clone()
+		}
+	}
+	if kept.len == 0 {
+		return error('frame.DataFrame.drop: cannot drop all columns')
+	}
+	return new(kept)
+}
+
+// with_column adds a new Series or replaces an existing Series with the same name.
+pub fn (df DataFrame) with_column(col series.Series) !DataFrame {
+	if col.name.trim_space().len == 0 {
+		return error('frame.DataFrame.with_column: column name must not be empty')
+	}
+	if col.len() != df.nrows {
+		return error('frame.DataFrame.with_column: column `${col.name}` has ${col.len()} rows, expected ${df.nrows}')
+	}
+	mut cols := []series.Series{cap: df.columns.len + 1}
+	mut replaced := false
+	for existing in df.columns {
+		if existing.name == col.name {
+			cols << col.clone()
+			replaced = true
+		} else {
+			cols << existing.clone()
+		}
+	}
+	if !replaced {
+		cols << col.clone()
+	}
+	return new(cols)
+}
+
+// filter_mask retains only rows where `mask[i]` is true.
+pub fn (df DataFrame) filter_mask(mask []bool) !DataFrame {
+	if mask.len != df.nrows {
+		return error('frame.DataFrame.filter_mask: mask len (${mask.len}) != height (${df.nrows})')
+	}
+	mut indices := []int{cap: df.nrows}
+	for i, keep in mask {
+		if keep {
+			indices << i
+		}
+	}
+	return df.take(indices)
+}
+
+// filter evaluates `pred` for every row and returns a DataFrame of matching rows.
+pub fn (df DataFrame) filter(pred fn (RowView) bool) !DataFrame {
+	mut indices := []int{cap: df.nrows}
+	for i in 0 .. df.nrows {
+		view := RowView{
+			df:  &df
+			row: i
+		}
+		if pred(view) {
+			indices << i
+		}
+	}
+	return df.take(indices)
+}
+
+// sort returns a DataFrame sorted by column `by` (`asc` ascending/descending), nulls last.
+pub fn (df DataFrame) sort(by string, asc bool) !DataFrame {
+	idx := df.col_index[by] or { return error('frame.DataFrame.sort: unknown column `${by}`') }
+	order := df.columns[idx].sort_indices(asc)
+	return df.take(order)
+}
+
+fn encode_group_key(key_cols []series.Series, row int) string {
+	if key_cols.len == 1 {
+		c := key_cols[0]
+		if c.is_null(row) {
+			return '\x00N'
+		}
+		return match c.dtype {
+			.string { '\x01S' + c.str_data[row] }
+			.i64 { '\x01I${c.i64_data[row]}' }
+			.f64 { '\x01F${c.f64_data[row]}' }
+			.bool {
+				if c.bool_data[row] { '\x01B1' } else { '\x01B0' }
+			}
+		}
+	}
+	mut sb := strings.new_builder(32)
+	for i, c in key_cols {
+		if i > 0 {
+			sb.write_u8(0x1f)
+		}
+		if c.is_null(row) {
+			sb.write_string('\x00N')
+		} else {
+			match c.dtype {
+				.string {
+					sb.write_string('\x01S')
+					sb.write_string(c.str_data[row])
+				}
+				.i64 {
+					sb.write_string('\x01I')
+					sb.write_string('${c.i64_data[row]}')
+				}
+				.f64 {
+					sb.write_string('\x01F')
+					sb.write_string('${c.f64_data[row]}')
+				}
+				.bool {
+					sb.write_string(if c.bool_data[row] { '\x01B1' } else { '\x01B0' })
+				}
+			}
+		}
+	}
+	return sb.str()
+}
+
+// group_by groups rows by `keys` and computes `aggs` (`sum`, `mean`, `min`, `max`, `count`).
+pub fn (df DataFrame) group_by(keys []string, aggs []AggSpec) !DataFrame {
+	if keys.len == 0 {
+		return error('frame.DataFrame.group_by: at least one key column is required')
+	}
+	if aggs.len == 0 {
+		return error('frame.DataFrame.group_by: at least one aggregation is required')
+	}
+	mut key_cols := []series.Series{cap: keys.len}
+	for k in keys {
+		idx := df.col_index[k] or {
+			return error('frame.DataFrame.group_by: unknown key column `${k}`')
+		}
+		key_cols << df.columns[idx]
+	}
+	mut agg_cols := []series.Series{cap: aggs.len}
+	mut seen_names := map[string]bool{}
+	for k in keys {
+		seen_names[k] = true
+	}
+	for a in aggs {
+		idx := df.col_index[a.column] or {
+			return error('frame.DataFrame.group_by: unknown agg column `${a.column}`')
+		}
+		col := df.columns[idx]
+		if a.op != .count && col.dtype == .string {
+			return error('frame.DataFrame.group_by: numeric aggregation `${a.op}` cannot run on string column `${a.column}`')
+		}
+		out_name := a.output_name()
+		if out_name in seen_names {
+			return error('frame.DataFrame.group_by: duplicate output column `${out_name}`')
+		}
+		seen_names[out_name] = true
+		agg_cols << col
+	}
+
+	mut group_map := map[string]int{}
+	mut group_rep_row := []int{}
+	mut group_rows := [][]int{}
+
+	for r in 0 .. df.nrows {
+		gkey := encode_group_key(key_cols, r)
+		if gkey in group_map {
+			gid := group_map[gkey]
+			group_rows[gid] << r
+		} else {
+			gid := group_rep_row.len
+			group_map[gkey] = gid
+			group_rep_row << r
+			group_rows << [r]
+		}
+	}
+
+	num_groups := group_rep_row.len
+	mut out_cols := []series.Series{cap: keys.len + aggs.len}
+	for kc in key_cols {
+		out_cols << kc.take(group_rep_row)!
+	}
+
+	for ai, a in aggs {
+		src := agg_cols[ai]
+		out_name := a.output_name()
+		if a.op == .count {
+			mut counts := []i64{len: num_groups}
+			for gid, rows in group_rows {
+				mut c := i64(0)
+				for r in rows {
+					if src.is_valid(r) {
+						c++
+					}
+				}
+				counts[gid] = c
+			}
+			out_cols << series.new_i64(out_name, counts)
+			continue
+		}
+
+		mut vals := []f64{len: num_groups}
+		mut valid := []bool{len: num_groups}
+		for gid, rows in group_rows {
+			mut cnt := 0
+			mut sum_acc := 0.0
+			mut c_corr := 0.0
+			mut min_v := math.inf(1)
+			mut max_v := math.inf(-1)
+			for r in rows {
+				if src.is_null(r) {
+					continue
+				}
+				v := src.get_numeric_f64(r)!
+				cnt++
+				// Neumaier compensated sum inside group loop
+				t := sum_acc + v
+				if math.abs(sum_acc) >= math.abs(v) {
+					c_corr += (sum_acc - t) + v
+				} else {
+					c_corr += (v - t) + sum_acc
+				}
+				sum_acc = t
+				if v < min_v {
+					min_v = v
+				}
+				if v > max_v {
+					max_v = v
+				}
+			}
+			if cnt == 0 {
+				valid[gid] = false
+				vals[gid] = 0.0
+			} else {
+				valid[gid] = true
+				total := sum_acc + c_corr
+				vals[gid] = match a.op {
+					.sum { total }
+					.mean { total / f64(cnt) }
+					.min { min_v }
+					.max { max_v }
+					.count { f64(cnt) }
+				}
+			}
+		}
+		out_cols << series.new_f64_nullable(out_name, vals, valid)!
+	}
+
+	return new(out_cols)
+}
+
+fn encode_join_key(col series.Series, row int) ?string {
+	if col.is_null(row) {
+		return none
+	}
+	return match col.dtype {
+		.string { 'S:' + col.str_data[row] }
+		.i64 { 'I:${col.i64_data[row]}' }
+		.f64 { 'F:${col.f64_data[row]}' }
+		.bool {
+			if col.bool_data[row] { 'B:1' } else { 'B:0' }
+		}
+	}
+}
+
+// join performs a hash `inner` or `left` join on key column `on`.
+pub fn (df DataFrame) join(other DataFrame, on string, opts JoinOptions) !DataFrame {
+	l_idx := df.col_index[on] or {
+		return error('frame.DataFrame.join: left table missing join key `${on}`')
+	}
+	r_idx := other.col_index[on] or {
+		return error('frame.DataFrame.join: right table missing join key `${on}`')
+	}
+	l_key := df.columns[l_idx]
+	r_key := other.columns[r_idx]
+	if l_key.dtype != r_key.dtype {
+		return error('frame.DataFrame.join: key `${on}` dtype mismatch (${l_key.dtype} vs ${r_key.dtype})')
+	}
+
+	mut right_map := map[string][]int{}
+	for r in 0 .. other.nrows {
+		if k := encode_join_key(r_key, r) {
+			right_map[k] << r
+		}
+	}
+
+	mut left_take := []int{cap: df.nrows}
+	mut right_take := []int{cap: df.nrows}
+	for l in 0 .. df.nrows {
+		if k := encode_join_key(l_key, l) {
+			if matches := right_map[k] {
+				for mr in matches {
+					left_take << l
+					right_take << mr
+				}
+				continue
+			}
+		}
+		if opts.how == .left {
+			left_take << l
+			right_take << -1
+		}
+	}
+
+	mut out_cols := []series.Series{cap: df.columns.len + other.columns.len - 1}
+	mut used_names := map[string]bool{}
+	for col in df.columns {
+		used_names[col.name] = true
+		out_cols << col.take(left_take)!
+	}
+	for col in other.columns {
+		if col.name == on {
+			continue
+		}
+		mut out_name := col.name
+		if out_name in used_names {
+			out_name = col.name + opts.right_suffix
+		}
+		if out_name in used_names {
+			return error('frame.DataFrame.join: column name collision on `${out_name}`')
+		}
+		used_names[out_name] = true
+		taken := col.take(right_take)!
+		out_cols << taken.with_name(out_name)
+	}
+	return new(out_cols)
+}
+
+// pretty formats up to `max_rows` rows as a readable ASCII table.
+pub fn (df DataFrame) pretty(max_rows int) string {
+	limit := if max_rows <= 0 || max_rows > df.nrows { df.nrows } else { max_rows }
+	mut widths := []int{cap: df.columns.len}
+	for col in df.columns {
+		mut w := col.name.len
+		header_type := '${col.dtype}'
+		if header_type.len > w {
+			w = header_type.len
+		}
+		for r in 0 .. limit {
+			cell := col.get_as_string(r, 'null') or { 'null' }
+			if cell.len > w {
+				w = cell.len
+			}
+		}
+		widths << w
+	}
+
+	mut sb := strings.new_builder(256)
+	sb.write_string('shape: (${df.nrows}, ${df.columns.len})\n')
+	for ci, col in df.columns {
+		if ci > 0 {
+			sb.write_string(' | ')
+		}
+		sb.write_string(pad_right(col.name, widths[ci]))
+	}
+	sb.write_u8(`\n`)
+	for ci, col in df.columns {
+		if ci > 0 {
+			sb.write_string(' | ')
+		}
+		sb.write_string(pad_right('${col.dtype}', widths[ci]))
+	}
+	sb.write_u8(`\n`)
+	for ci in 0 .. df.columns.len {
+		if ci > 0 {
+			sb.write_string('-+-')
+		}
+		sb.write_string('-'.repeat(widths[ci]))
+	}
+	sb.write_u8(`\n`)
+	for r in 0 .. limit {
+		for ci, col in df.columns {
+			if ci > 0 {
+				sb.write_string(' | ')
+			}
+			cell := col.get_as_string(r, 'null') or { 'null' }
+			sb.write_string(pad_right(cell, widths[ci]))
+		}
+		sb.write_u8(`\n`)
+	}
+	if limit < df.nrows {
+		sb.write_string('... (${df.nrows - limit} more rows)\n')
+	}
+	return sb.str()
+}
+
+fn pad_right(s string, width int) string {
+	if s.len >= width {
+		return s
+	}
+	return s + ' '.repeat(width - s.len)
+}

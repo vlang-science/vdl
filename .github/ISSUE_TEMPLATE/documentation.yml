@@ -1,0 +1,19 @@
+name: "📕 Documentation Issue"
+description: Report an issue in VDL documentation or examples
+title: "(short issue description)"
+labels: [documentation]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the issue
+      description: A clear and concise description of the documentation gap or error.
+    validations:
+      required: true
+  - type: textarea
+    id: links
+    attributes:
+      label: Links
+      description: Include links to affected files or `vlang-science.github.io/vdl/` pages.
+    validations:
+      required: true

@@ -1,0 +1,35 @@
+name: 🚀 Feature Request
+description: Suggest a new columnar, I/O, lazy query, interop, or vector data capability for VDL
+title: "(short issue description)"
+labels: [feature-request]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the feature
+      description: A clear and concise description of the proposed capability and target package (`series/`, `frame/`, `io/`, `lazy/`, `interop/`, `vector/`).
+    validations:
+      required: true
+  - type: textarea
+    id: use-case
+    attributes:
+      label: Use Case & Data Contract
+      description: Why is this needed, and how does it handle nulls, bounds, and `vlib`/`vsl` reuse?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Design
+      description: Sketch public V APIs and verification strategy.
+    validations:
+      required: false
+  - type: checkboxes
+    id: ack
+    attributes:
+      label: Acknowledgements
+      options:
+        - label: I aligned this scope with `AGENTS.md` and `docs/ARCHITECTURE.md`
+          required: true
+        - label: I may be able to implement this feature request
+          required: false
