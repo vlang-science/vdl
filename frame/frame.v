@@ -139,6 +139,7 @@ pub fn (a AggSpec) output_name() string {
 pub enum JoinKind {
 	inner
 	left
+	outer
 }
 
 // JoinOptions configures DataFrame join behavior.
@@ -594,7 +595,9 @@ fn encode_join_key(col series.Series, row int) ?string {
 	}
 }
 
-// join performs a hash `inner` or `left` join on key column `on`.
+// join performs a hash `inner`, `left` or full `outer` join on key column
+// `on`. For `outer`, right rows without a left match are appended with null
+// left columns and the output key column is coalesced from the right key.
 pub fn (df DataFrame) join(other DataFrame, on string, opts JoinOptions) !DataFrame {
 	l_idx := df.col_index[on] or {
 		return error('frame.DataFrame.join: left table missing join key `${on}`')
@@ -617,27 +620,41 @@ pub fn (df DataFrame) join(other DataFrame, on string, opts JoinOptions) !DataFr
 
 	mut left_take := []int{cap: df.nrows}
 	mut right_take := []int{cap: df.nrows}
+	mut right_matched := []bool{len: other.nrows}
 	for l in 0 .. df.nrows {
 		if k := encode_join_key(l_key, l) {
 			if matches := right_map[k] {
 				for mr in matches {
 					left_take << l
 					right_take << mr
+					right_matched[mr] = true
 				}
 				continue
 			}
 		}
-		if opts.how == .left {
+		if opts.how == .left || opts.how == .outer {
 			left_take << l
 			right_take << -1
+		}
+	}
+	if opts.how == .outer {
+		for r in 0 .. other.nrows {
+			if !right_matched[r] {
+				left_take << -1
+				right_take << r
+			}
 		}
 	}
 
 	mut out_cols := []series.Series{cap: df.columns.len + other.columns.len - 1}
 	mut used_names := map[string]bool{}
-	for col in df.columns {
+	for ci, col in df.columns {
 		used_names[col.name] = true
-		out_cols << col.take(left_take)!
+		if opts.how == .outer && ci == l_idx {
+			out_cols << coalesce_join_key(l_key, r_key, left_take, right_take)!
+		} else {
+			out_cols << col.take(left_take)!
+		}
 	}
 	for col in other.columns {
 		if col.name == on {
@@ -655,6 +672,79 @@ pub fn (df DataFrame) join(other DataFrame, on string, opts JoinOptions) !DataFr
 		out_cols << taken.with_name(out_name)
 	}
 	return new(out_cols)
+}
+
+// coalesce_join_key builds the outer-join key column: left key values where
+// the left row exists, right key values for right-only rows, null where the
+// source key itself is null.
+fn coalesce_join_key(l_key series.Series, r_key series.Series, left_take []int, right_take []int) !series.Series {
+	n := left_take.len
+	match l_key.dtype {
+		.i64 {
+			mut vals := []i64{len: n}
+			mut valid := []bool{len: n}
+			for i in 0 .. n {
+				if left_take[i] >= 0 {
+					if !l_key.is_null(left_take[i]) {
+						vals[i] = l_key.get_i64(left_take[i])!
+						valid[i] = true
+					}
+				} else if right_take[i] >= 0 && !r_key.is_null(right_take[i]) {
+					vals[i] = r_key.get_i64(right_take[i])!
+					valid[i] = true
+				}
+			}
+			return series.new_i64_nullable(l_key.name, vals, valid)
+		}
+		.f64 {
+			mut vals := []f64{len: n}
+			mut valid := []bool{len: n}
+			for i in 0 .. n {
+				if left_take[i] >= 0 {
+					if !l_key.is_null(left_take[i]) {
+						vals[i] = l_key.get_f64(left_take[i])!
+						valid[i] = true
+					}
+				} else if right_take[i] >= 0 && !r_key.is_null(right_take[i]) {
+					vals[i] = r_key.get_f64(right_take[i])!
+					valid[i] = true
+				}
+			}
+			return series.new_f64_nullable(l_key.name, vals, valid)
+		}
+		.string {
+			mut vals := []string{len: n}
+			mut valid := []bool{len: n}
+			for i in 0 .. n {
+				if left_take[i] >= 0 {
+					if !l_key.is_null(left_take[i]) {
+						vals[i] = l_key.get_string(left_take[i])!
+						valid[i] = true
+					}
+				} else if right_take[i] >= 0 && !r_key.is_null(right_take[i]) {
+					vals[i] = r_key.get_string(right_take[i])!
+					valid[i] = true
+				}
+			}
+			return series.new_string_nullable(l_key.name, vals, valid)
+		}
+		.bool {
+			mut vals := []bool{len: n}
+			mut valid := []bool{len: n}
+			for i in 0 .. n {
+				if left_take[i] >= 0 {
+					if !l_key.is_null(left_take[i]) {
+						vals[i] = l_key.get_bool(left_take[i])!
+						valid[i] = true
+					}
+				} else if right_take[i] >= 0 && !r_key.is_null(right_take[i]) {
+					vals[i] = r_key.get_bool(right_take[i])!
+					valid[i] = true
+				}
+			}
+			return series.new_bool_nullable(l_key.name, vals, valid)
+		}
+	}
 }
 
 // pretty formats up to `max_rows` rows as a readable ASCII table.
