@@ -47,8 +47,24 @@ pub fn from_csv(text string, cfg CsvReadConfig) !frame.DataFrame {
 	if cfg.max_bytes > 0 && text.len > cfg.max_bytes {
 		return error('io.from_csv: CSV byte size (${text.len}) exceeds max_bytes (${cfg.max_bytes})')
 	}
+	mut null_set := map[string]bool{}
+	mut max_null_len := 0
+	for tok in cfg.null_tokens {
+		null_set[tok] = true
+		if tok.len > max_null_len {
+			max_null_len = tok.len
+		}
+	}
+
+	// Fields are distributed straight into columns as records arrive, so
+	// no intermediate [][]string row matrix (and no second transpose
+	// pass over every cell) is ever materialized.
 	mut reader := csv.new_reader(text, delimiter: cfg.delimiter, comment: cfg.comment)
-	mut rows := [][]string{}
+	mut col_names := []string{}
+	mut col_count := -1
+	mut raw_cols := [][]string{}
+	mut valid_cols := [][]bool{}
+	mut data_rows := 0
 	for {
 		rec := reader.read() or {
 			if err.msg().contains('end of file') {
@@ -56,51 +72,44 @@ pub fn from_csv(text string, cfg CsvReadConfig) !frame.DataFrame {
 			}
 			return error('io.from_csv: ${err.msg()}')
 		}
-		rows << rec
-		if cfg.max_rows > 0 && rows.len > cfg.max_rows + if cfg.has_header { 1 } else { 0 } {
-			return error('io.from_csv: row count exceeds max_rows (${cfg.max_rows})')
-		}
-	}
-	if rows.len == 0 {
-		return error('io.from_csv: CSV input has no records')
-	}
-	col_count := rows[0].len
-	if col_count == 0 {
-		return error('io.from_csv: CSV header has zero columns')
-	}
-	mut col_names := []string{cap: col_count}
-	if cfg.has_header {
-		for i, h in rows[0] {
-			trimmed := h.trim_space()
-			col_names << if trimmed.len > 0 { trimmed } else { 'column_${i}' }
-		}
-	} else {
-		for i in 0 .. col_count {
-			col_names << 'column_${i}'
-		}
-	}
-	start_row := if cfg.has_header { 1 } else { 0 }
-	data_rows := rows.len - start_row
-
-	mut null_set := map[string]bool{}
-	for tok in cfg.null_tokens {
-		null_set[tok] = true
-	}
-
-	mut raw_cols := [][]string{len: col_count, init: []string{len: data_rows}}
-	mut valid_cols := [][]bool{len: col_count, init: []bool{len: data_rows}}
-	for r in 0 .. data_rows {
-		row := rows[start_row + r]
-		for c in 0 .. col_count {
-			cell := if c < row.len { row[c] } else { '' }
-			if cell in null_set {
-				valid_cols[c][r] = false
-				raw_cols[c][r] = ''
+		if col_count < 0 {
+			col_count = rec.len
+			if col_count == 0 {
+				return error('io.from_csv: CSV header has zero columns')
+			}
+			if cfg.has_header {
+				for i, h in rec {
+					trimmed := h.trim_space()
+					col_names << if trimmed.len > 0 { trimmed } else { 'column_${i}' }
+				}
 			} else {
-				valid_cols[c][r] = true
-				raw_cols[c][r] = cell
+				for i in 0 .. col_count {
+					col_names << 'column_${i}'
+				}
+			}
+			raw_cols = [][]string{len: col_count, init: []string{}}
+			valid_cols = [][]bool{len: col_count, init: []bool{}}
+			if cfg.has_header {
+				continue
 			}
 		}
+		if cfg.max_rows > 0 && data_rows >= cfg.max_rows {
+			return error('io.from_csv: row count exceeds max_rows (${cfg.max_rows})')
+		}
+		for c in 0 .. col_count {
+			cell := if c < rec.len { rec[c] } else { '' }
+			if cell.len <= max_null_len && cell in null_set {
+				valid_cols[c] << false
+				raw_cols[c] << ''
+			} else {
+				valid_cols[c] << true
+				raw_cols[c] << cell
+			}
+		}
+		data_rows++
+	}
+	if col_count < 0 {
+		return error('io.from_csv: CSV input has no records')
 	}
 
 	mut result_cols := []series.Series{cap: col_count}
@@ -151,12 +160,16 @@ fn build_inferred_series(name string, raw []string, valid []bool, infer bool) !s
 	mut bool_vals := []bool{len: n}
 	mut i64_vals := []i64{len: n}
 	mut f64_vals := []f64{len: n}
+	// While every cell so far parses as i64, the f64 parse is deferred:
+	// an integer string always parses as f64 too, so if a later cell
+	// breaks i64 the f64 values for earlier rows are backfilled then.
+	mut f64_deferred := true
 	for i, cell in raw {
 		if !valid[i] {
 			continue
 		}
 		saw_valid = true
-		trimmed := cell.trim_space()
+		trimmed := trim_cell(cell)
 		if can_bool {
 			if v := parse_bool_strict(trimmed) {
 				bool_vals[i] = v
@@ -164,18 +177,43 @@ fn build_inferred_series(name string, raw []string, valid []bool, infer bool) !s
 				can_bool = false
 			}
 		}
+		mut int_ok := false
 		if can_i64 {
-			if v := strconv.parse_int(trimmed, 10, 64) {
+			// parse_int can never succeed on a float-shaped token.
+			if trimmed.contains('.') || trimmed.contains('e') || trimmed.contains('E') {
+				can_i64 = false
+			} else if v := strconv.parse_int(trimmed, 10, 64) {
 				i64_vals[i] = v
+				int_ok = true
 			} else {
 				can_i64 = false
 			}
 		}
 		if can_f64 {
-			if v := strconv.atof64(trimmed) {
-				f64_vals[i] = v
+			if int_ok && f64_deferred {
+				// Deferred; see the backfill below if i64 later fails.
 			} else {
-				can_f64 = false
+				if f64_deferred {
+					for j in 0 .. i {
+						if valid[j] {
+							f64_vals[j] = strconv.atof64(trim_cell(raw[j])) or {
+								can_f64 = false
+								0.0
+							}
+							if !can_f64 {
+								break
+							}
+						}
+					}
+					f64_deferred = false
+				}
+				if can_f64 {
+					if v := strconv.atof64(trimmed) {
+						f64_vals[i] = v
+					} else {
+						can_f64 = false
+					}
+				}
 			}
 		}
 		if !can_bool && !can_i64 && !can_f64 {
@@ -194,12 +232,34 @@ fn build_inferred_series(name string, raw []string, valid []bool, infer bool) !s
 	return series.new_string_nullable(name, raw, valid)
 }
 
+// trim_cell is trim_space without allocating when the cell has no
+// leading or trailing whitespace (the common case in machine-written CSV).
+fn trim_cell(s string) string {
+	mut start := 0
+	mut end := s.len
+	for start < end && (s[start] == ` ` || s[start] == `\t` || s[start] == `\n`
+		|| s[start] == `\r` || s[start] == `\v` || s[start] == `\f`) {
+		start++
+	}
+	for end > start && (s[end - 1] == ` ` || s[end - 1] == `\t` || s[end - 1] == `\n`
+		|| s[end - 1] == `\r` || s[end - 1] == `\v` || s[end - 1] == `\f`) {
+		end--
+	}
+	if start == 0 && end == s.len {
+		return s
+	}
+	return s[start..end]
+}
+
 fn parse_bool_strict(s string) ?bool {
-	lower := s.trim_space().to_lower()
-	if lower == 'true' {
+	// Case-insensitive exact match without allocating a lowered copy.
+	if s.len == 4 && (s[0] == `t` || s[0] == `T`) && (s[1] == `r` || s[1] == `R`)
+		&& (s[2] == `u` || s[2] == `U`) && (s[3] == `e` || s[3] == `E`) {
 		return true
 	}
-	if lower == 'false' {
+	if s.len == 5 && (s[0] == `f` || s[0] == `F`) && (s[1] == `a` || s[1] == `A`)
+		&& (s[2] == `l` || s[2] == `L`) && (s[3] == `s` || s[3] == `S`)
+		&& (s[4] == `e` || s[4] == `E`) {
 		return false
 	}
 	return none
