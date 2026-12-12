@@ -1082,7 +1082,98 @@ fn decode_pq_column_chunk(data []u8, footer_start int, ls PqSchemaElem, dtype se
 		}
 	}
 
-	poff := int(meta.data_page_offset)
+	// A column chunk may hold many data pages; consume pages until the
+	// chunk's declared num_values are all decoded (reading only the first
+	// page silently truncated multi-page chunks).
+	total := int(meta.num_values)
+	mut parts := []series.Series{}
+	mut consumed := 0
+	mut poff := int(meta.data_page_offset)
+	for consumed < total {
+		page, next := decode_pq_data_page(data, footer_start, poff, ls, dtype, meta,
+			is_optional, dict_f64, dict_i64, dict_str)!
+		// Empty data pages are legal (parquet-testing
+		// empty_data_pages_v1.parquet starts with them); progress is
+		// guaranteed by the offset advancing past each page header.
+		if next <= poff {
+			return error('io.from_parquet: data page at offset ${poff} does not advance')
+		}
+		consumed += page.len()
+		if page.len() > 0 {
+			parts << page
+		}
+		poff = next
+	}
+	if consumed > total {
+		return error('io.from_parquet: data pages hold ${consumed} values but chunk declares ${total}')
+	}
+	if parts.len == 1 {
+		return parts[0]
+	}
+	if parts.len == 0 {
+		// Chunk declares zero values: return an empty typed column.
+		return match dtype {
+			.f64 { series.new_f64_nullable(ls.name, []f64{}, []bool{})! }
+			.i64 { series.new_i64_nullable(ls.name, []i64{}, []bool{})! }
+			.string { series.new_string_nullable(ls.name, []string{}, []bool{})! }
+			.bool { series.new_bool_nullable(ls.name, []bool{}, []bool{})! }
+		}
+	}
+	return concat_pq_series(parts, ls.name, dtype)
+}
+
+// concat_pq_series concatenates same-dtype page results into one Series.
+fn concat_pq_series(parts []series.Series, name string, dtype series.DType) !series.Series {
+	mut total := 0
+	for p in parts {
+		total += p.len()
+	}
+	mut valid := []bool{cap: total}
+	for p in parts {
+		for r in 0 .. p.len() {
+			valid << p.is_valid(r)
+		}
+	}
+	vbitmap := series.ValidityBitmap.from_bools(valid)
+	match dtype {
+		.f64 {
+			mut vals := []f64{cap: total}
+			for p in parts {
+				vals << p.f64_data
+			}
+			return series.new_from_parts(name, dtype, vbitmap, vals, []i64{}, []string{},
+				[]bool{})
+		}
+		.i64 {
+			mut vals := []i64{cap: total}
+			for p in parts {
+				vals << p.i64_data
+			}
+			return series.new_from_parts(name, dtype, vbitmap, []f64{}, vals, []string{},
+				[]bool{})
+		}
+		.string {
+			mut vals := []string{cap: total}
+			for p in parts {
+				vals << p.str_data
+			}
+			return series.new_from_parts(name, dtype, vbitmap, []f64{}, []i64{}, vals,
+				[]bool{})
+		}
+		.bool {
+			mut vals := []bool{cap: total}
+			for p in parts {
+				vals << p.bool_data
+			}
+			return series.new_from_parts(name, dtype, vbitmap, []f64{}, []i64{}, []string{},
+				vals)
+		}
+	}
+}
+
+// decode_pq_data_page decodes the single data page at `poff` and returns its
+// values plus the offset just past the page payload.
+fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, dtype series.DType, meta PqColumnMeta, is_optional bool, dict_f64 []f64, dict_i64 []i64, dict_str []string) !(series.Series, int) {
 	if poff < 4 || poff >= footer_start {
 		return error('io.from_parquet: data_page_offset ${poff} out of bounds')
 	}
@@ -1163,7 +1254,8 @@ fn decode_pq_column_chunk(data []u8, footer_start int, ls PqSchemaElem, dtype se
 					}
 				}
 			}
-			return series.new_f64_nullable(ls.name, out, valid)
+			s_out := series.new_f64_nullable(ls.name, out, valid)!
+			return s_out, payload_start + plen
 		}
 		.i64 {
 			mut out := []i64{len: n}
@@ -1189,7 +1281,8 @@ fn decode_pq_column_chunk(data []u8, footer_start int, ls PqSchemaElem, dtype se
 					}
 				}
 			}
-			return series.new_i64_nullable(ls.name, out, valid)
+			s_out := series.new_i64_nullable(ls.name, out, valid)!
+			return s_out, payload_start + plen
 		}
 		.string {
 			mut out := []string{len: n}
@@ -1215,7 +1308,8 @@ fn decode_pq_column_chunk(data []u8, footer_start int, ls PqSchemaElem, dtype se
 					}
 				}
 			}
-			return series.new_string_nullable(ls.name, out, valid)
+			s_out := series.new_string_nullable(ls.name, out, valid)!
+			return s_out, payload_start + plen
 		}
 		.bool {
 			needed := (non_null_count + 7) / 8
@@ -1230,7 +1324,8 @@ fn decode_pq_column_chunk(data []u8, footer_start int, ls PqSchemaElem, dtype se
 					k++
 				}
 			}
-			return series.new_bool_nullable(ls.name, out, valid)
+			s_out := series.new_bool_nullable(ls.name, out, valid)!
+			return s_out, payload_start + plen
 		}
 	}
 }

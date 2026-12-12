@@ -9,7 +9,9 @@ Requires PyArrow (generated with pyarrow 26.0.1). The table is:
     b: bool     [True, False, None, True]
 
 Files: golden.parquet (plain, no dict), golden_snappy_dict.parquet
-(PyArrow defaults), golden.arrow (IPC file), golden.arrows (IPC stream).
+(PyArrow defaults), golden.arrow (IPC file), golden.arrows (IPC stream),
+golden_multipage.parquet (4000 rows i=0..3999 / s="v{i%7}" written with
+data_page_size=256 so each column chunk spans many data pages).
 
 The V tests in ../io_test.v assert vdl reads these byte-exactly. The
 reverse direction (vdl writes, PyArrow reads) was verified manually with
@@ -45,6 +47,18 @@ def main():
     with pa.OSFile(os.path.join(OUT, "golden.arrows"), "wb") as sink:
         with ipc.new_stream(sink, t.schema) as w:
             w.write_table(t)
+    multi = pa.table(
+        {
+            "i": pa.array(list(range(4000)), pa.int64()),
+            "s": pa.array([f"v{i % 7}" for i in range(4000)], pa.string()),
+        }
+    )
+    pq.write_table(
+        multi,
+        os.path.join(OUT, "golden_multipage.parquet"),
+        data_page_size=256,
+        write_statistics=False,
+    )
     print("regenerated goldens in", OUT)
 
 

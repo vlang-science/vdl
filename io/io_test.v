@@ -216,3 +216,18 @@ fn test_arrow_stream_reads_pyarrow_golden() {
 	df := from_arrow_stream(raw.to_bytes())!
 	assert_dfs_equal(golden_expected_df()!, df)!
 }
+
+fn test_parquet_reads_all_pages_of_multipage_chunk() {
+	// PyArrow wrote 4000 rows with data_page_size=256, so each column chunk
+	// spans many data pages. Reading only the first page used to return
+	// 1024 rows silently.
+	raw := $embed_file('testdata/golden_multipage.parquet')
+	df := from_parquet(raw.to_bytes())!
+	assert df.height() == 4000
+	icol := df.column('i')!
+	scol := df.column('s')!
+	for r in 0 .. 4000 {
+		assert icol.get_i64(r)! == i64(r)
+		assert scol.get_string(r)! == 'v${r % 7}'
+	}
+}
