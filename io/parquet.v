@@ -16,13 +16,16 @@ const pq_codec_zstd = i32(6)
 
 // Parquet Physical Type identifiers (parquet.thrift).
 const pq_type_boolean = i32(0)
+const pq_type_int32 = i32(1)
 const pq_type_int64 = i32(2)
+const pq_type_float = i32(4)
 const pq_type_double = i32(5)
 const pq_type_byte_array = i32(6)
 
 // Parquet RepetitionType identifiers.
 const pq_rep_required = i32(0)
 const pq_rep_optional = i32(1)
+const pq_rep_repeated = i32(2)
 
 // Parquet Encoding identifiers.
 const pq_enc_plain = i32(0)
@@ -227,6 +230,15 @@ pub fn from_parquet(data []u8) !frame.DataFrame {
 		if idx == 0 && elem.num_children > 0 {
 			continue
 		}
+		// Nested groups and repeated fields have repetition levels this
+		// flat reader cannot reconstruct; reject them loudly instead of
+		// silently returning leaf-flattened rows.
+		if elem.num_children > 0 {
+			return error('io.from_parquet: nested/group column `${elem.name}` is not supported')
+		}
+		if elem.rep_type == pq_rep_repeated {
+			return error('io.from_parquet: repeated column `${elem.name}` is not supported')
+		}
 		if elem.has_type {
 			leaf_schemas << elem
 		}
@@ -277,11 +289,13 @@ fn series_dtype_to_pq(dtype series.DType) i32 {
 	}
 }
 
+// pq_schema_to_dtype maps Parquet physical types to Series dtypes. INT32
+// widens to i64 and FLOAT widens to f64 (both lossless).
 fn pq_schema_to_dtype(elem PqSchemaElem) !series.DType {
 	return match elem.pq_type {
 		pq_type_boolean { series.DType.bool }
-		pq_type_int64 { series.DType.i64 }
-		pq_type_double { series.DType.f64 }
+		pq_type_int32, pq_type_int64 { series.DType.i64 }
+		pq_type_float, pq_type_double { series.DType.f64 }
 		pq_type_byte_array { series.DType.string }
 		else {
 			error('io.from_parquet: unsupported Parquet physical type ${elem.pq_type} on `${elem.name}`')
@@ -1075,8 +1089,8 @@ fn decode_pq_column_chunk(data []u8, footer_start int, ls PqSchemaElem, dtype se
 			meta.codec)!
 		dcnt := int(dhdr.num_values)
 		match dtype {
-			.f64 { dict_f64 = decode_plain_f64(dict_raw, dcnt)! }
-			.i64 { dict_i64 = decode_plain_i64(dict_raw, dcnt)! }
+			.f64 { dict_f64 = decode_plain_f64_phys(dict_raw, dcnt, ls.pq_type)! }
+			.i64 { dict_i64 = decode_plain_i64_phys(dict_raw, dcnt, ls.pq_type)! }
 			.string { dict_str = decode_plain_strings(dict_raw, dcnt)! }
 			.bool { return error('io.from_parquet: dictionary page not supported for bool') }
 		}
@@ -1214,6 +1228,13 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 		}
 	}
 
+	// Only PLAIN and dictionary value encodings are decoded; anything else
+	// (DELTA_*, BYTE_STREAM_SPLIT, ...) must fail loudly instead of being
+	// mis-decoded as PLAIN bytes.
+	if phdr.encoding != pq_enc_plain && phdr.encoding != pq_enc_rle_dictionary
+		&& phdr.encoding != 2 {
+		return error('io.from_parquet: unsupported Parquet value encoding id=${phdr.encoding}')
+	}
 	val_bytes := page_raw[cursor..]
 	use_dict := phdr.encoding == pq_enc_rle_dictionary || phdr.encoding == 2
 	if use_dict && !meta.has_dict_offset {
@@ -1245,7 +1266,7 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 					}
 				}
 			} else {
-				dense := decode_plain_f64(val_bytes, non_null_count)!
+				dense := decode_plain_f64_phys(val_bytes, non_null_count, ls.pq_type)!
 				mut k := 0
 				for i in 0 .. n {
 					if valid[i] {
@@ -1272,7 +1293,7 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 					}
 				}
 			} else {
-				dense := decode_plain_i64(val_bytes, non_null_count)!
+				dense := decode_plain_i64_phys(val_bytes, non_null_count, ls.pq_type)!
 				mut k := 0
 				for i in 0 .. n {
 					if valid[i] {
@@ -1328,6 +1349,37 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 			return s_out, payload_start + plen
 		}
 	}
+}
+
+// decode_plain_i64_phys decodes PLAIN INT32 (sign-extended) or INT64 values.
+fn decode_plain_i64_phys(raw []u8, count int, pq_type i32) ![]i64 {
+	if pq_type == pq_type_int32 {
+		if raw.len < count * 4 {
+			return error('io.from_parquet: truncated PLAIN INT32 payload (${raw.len} < ${count * 4})')
+		}
+		mut out := []i64{len: count}
+		for i in 0 .. count {
+			out[i] = i64(i32(binary.little_endian_u32_at(raw, i * 4)))
+		}
+		return out
+	}
+	return decode_plain_i64(raw, count)
+}
+
+// decode_plain_f64_phys decodes PLAIN FLOAT (widened) or DOUBLE values.
+fn decode_plain_f64_phys(raw []u8, count int, pq_type i32) ![]f64 {
+	if pq_type == pq_type_float {
+		if raw.len < count * 4 {
+			return error('io.from_parquet: truncated PLAIN FLOAT payload (${raw.len} < ${count * 4})')
+		}
+		mut out := []f64{len: count}
+		for i in 0 .. count {
+			bits := binary.little_endian_u32_at(raw, i * 4)
+			out[i] = f64(*unsafe { &f32(&bits) })
+		}
+		return out
+	}
+	return decode_plain_f64(raw, count)
 }
 
 fn decode_plain_f64(raw []u8, count int) ![]f64 {
