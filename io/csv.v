@@ -134,51 +134,23 @@ pub fn write_csv(df frame.DataFrame, path string, cfg CsvWriteConfig) ! {
 	os.write_file(path, text)!
 }
 
+// build_inferred_series infers the column dtype and converts values in a
+// single pass: each valid cell is trimmed once and parsed at most once per
+// candidate dtype, with successful parses kept for the winning dtype. The
+// dtype priority (bool > i64 > f64 > string) and the per-cell fallbacks
+// match the previous two-pass inference exactly.
 fn build_inferred_series(name string, raw []string, valid []bool, infer bool) !series.Series {
 	if !infer {
 		return series.new_string_nullable(name, raw, valid)
 	}
-	dtype := infer_column_dtype(raw, valid)
 	n := raw.len
-	match dtype {
-		.bool {
-			mut vals := []bool{len: n}
-			for i in 0 .. n {
-				if valid[i] {
-					vals[i] = parse_bool_strict(raw[i]) or { false }
-				}
-			}
-			return series.new_bool_nullable(name, vals, valid)
-		}
-		.i64 {
-			mut vals := []i64{len: n}
-			for i in 0 .. n {
-				if valid[i] {
-					vals[i] = strconv.parse_int(raw[i].trim_space(), 10, 64) or { 0 }
-				}
-			}
-			return series.new_i64_nullable(name, vals, valid)
-		}
-		.f64 {
-			mut vals := []f64{len: n}
-			for i in 0 .. n {
-				if valid[i] {
-					vals[i] = strconv.atof64(raw[i].trim_space()) or { 0.0 }
-				}
-			}
-			return series.new_f64_nullable(name, vals, valid)
-		}
-		.string {
-			return series.new_string_nullable(name, raw, valid)
-		}
-	}
-}
-
-fn infer_column_dtype(raw []string, valid []bool) series.DType {
 	mut saw_valid := false
 	mut can_bool := true
 	mut can_i64 := true
 	mut can_f64 := true
+	mut bool_vals := []bool{len: n}
+	mut i64_vals := []i64{len: n}
+	mut f64_vals := []f64{len: n}
 	for i, cell in raw {
 		if !valid[i] {
 			continue
@@ -186,40 +158,40 @@ fn infer_column_dtype(raw []string, valid []bool) series.DType {
 		saw_valid = true
 		trimmed := cell.trim_space()
 		if can_bool {
-			if _ := parse_bool_strict(trimmed) {
+			if v := parse_bool_strict(trimmed) {
+				bool_vals[i] = v
 			} else {
 				can_bool = false
 			}
 		}
 		if can_i64 {
-			if _ := strconv.parse_int(trimmed, 10, 64) {
+			if v := strconv.parse_int(trimmed, 10, 64) {
+				i64_vals[i] = v
 			} else {
 				can_i64 = false
 			}
 		}
 		if can_f64 {
-			if _ := strconv.atof64(trimmed) {
+			if v := strconv.atof64(trimmed) {
+				f64_vals[i] = v
 			} else {
 				can_f64 = false
 			}
 		}
 		if !can_bool && !can_i64 && !can_f64 {
-			return .string
+			return series.new_string_nullable(name, raw, valid)
 		}
 	}
-	if !saw_valid {
-		return .string
+	if saw_valid && can_bool {
+		return series.new_bool_nullable(name, bool_vals, valid)
 	}
-	if can_bool {
-		return .bool
+	if saw_valid && can_i64 {
+		return series.new_i64_nullable(name, i64_vals, valid)
 	}
-	if can_i64 {
-		return .i64
+	if saw_valid && can_f64 {
+		return series.new_f64_nullable(name, f64_vals, valid)
 	}
-	if can_f64 {
-		return .f64
-	}
-	return .string
+	return series.new_string_nullable(name, raw, valid)
 }
 
 fn parse_bool_strict(s string) ?bool {
