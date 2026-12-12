@@ -17,6 +17,15 @@ Reproducible single-core (`taskset -c 0`) `-prod` benchmarks comparing `vdl` aga
 | `vdl` Vector Cosine Top-10 (10k x 64d) | `1.532 ms` | Via `vsl.la.vector_dot` + norms |
 | Python NumPy Cosine Top-10 (10k x 64d) | `0.361 ms` | BLAS `SGEMV`/`DGEMV` matvec |
 
+## Cross-engine benchmark (1,000,000 rows)
+
+`cross_engine/` compares the same workload across `vdl`, pandas, Polars,
+and DuckDB on one core, with identical checksums enforced across engines.
+Current baseline (median of 11): `vdl` is correct and slower — about 25x on
+CSV read, 4-5x on filter+`group_by`, 2.5x on full sort vs Polars. See
+[`cross_engine/SUMMARY.md`](cross_engine/SUMMARY.md) for the table, caveats,
+and reproduction steps.
+
 ## Running Locally
 
 ```bash
