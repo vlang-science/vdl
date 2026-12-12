@@ -3,6 +3,7 @@ module frame
 import math
 import strings
 import vdl.series
+import vsl.fit
 import vsl.stats
 
 // Field describes a named, typed column in a DataFrame Schema.
@@ -412,6 +413,82 @@ pub fn (df DataFrame) sort(by string, asc bool) !DataFrame {
 	idx := df.col_index[by] or { return error('frame.DataFrame.sort: unknown column `${by}`') }
 	order := df.columns[idx].sort_indices(asc)
 	return df.take(order)
+}
+
+// LinearFit is the result of an ordinary least squares fit `y ~ intercept
+// + slope * x` over the pairwise-valid rows of two columns.
+pub struct LinearFit {
+pub:
+	intercept       f64
+	slope           f64
+	sigma_intercept f64
+	sigma_slope     f64
+	chi2            f64
+	r2              f64
+	n               int
+}
+
+// linear_regression fits `y ~ x` by least squares, delegating the fit to
+// `vsl.fit.linear_sigma` (errors-on-y model). Rows where either column is
+// null are dropped pairwise. Errors on unknown or non-numeric columns,
+// fewer than two valid pairs, or zero variance in `x`.
+pub fn (df DataFrame) linear_regression(x string, y string) !LinearFit {
+	xc := df.column(x) or {
+		return error('frame.DataFrame.linear_regression: unknown column `${x}`')
+	}
+	yc := df.column(y) or {
+		return error('frame.DataFrame.linear_regression: unknown column `${y}`')
+	}
+	if xc.dtype != .f64 && xc.dtype != .i64 {
+		return error('frame.DataFrame.linear_regression: column `${x}` must be numeric, got ${xc.dtype}')
+	}
+	if yc.dtype != .f64 && yc.dtype != .i64 {
+		return error('frame.DataFrame.linear_regression: column `${y}` must be numeric, got ${yc.dtype}')
+	}
+	mut xs := []f64{cap: df.nrows}
+	mut ys := []f64{cap: df.nrows}
+	for r in 0 .. df.nrows {
+		if xc.is_valid(r) && yc.is_valid(r) {
+			xs << xc.get_numeric_f64(r)!
+			ys << yc.get_numeric_f64(r)!
+		}
+	}
+	if xs.len < 2 {
+		return error('frame.DataFrame.linear_regression: need at least two pairwise-valid rows, got ${xs.len}')
+	}
+	mut x_mean := 0.0
+	for v in xs {
+		x_mean += v
+	}
+	x_mean /= f64(xs.len)
+	mut sxx := 0.0
+	for v in xs {
+		sxx += (v - x_mean) * (v - x_mean)
+	}
+	if sxx == 0.0 {
+		return error('frame.DataFrame.linear_regression: column `${x}` has zero variance')
+	}
+	a, b, sigma_a, sigma_b, chi_2 := fit.linear_sigma(xs, ys)
+	mut y_mean := 0.0
+	for v in ys {
+		y_mean += v
+	}
+	y_mean /= f64(ys.len)
+	mut ss_tot := 0.0
+	for v in ys {
+		ss_tot += (v - y_mean) * (v - y_mean)
+	}
+	// ss_tot == 0 (constant y) implies chi_2 == 0 via the fit; report R² 1.
+	r2 := if ss_tot > 0.0 { 1.0 - chi_2 / ss_tot } else { 1.0 }
+	return LinearFit{
+		intercept:       a
+		slope:           b
+		sigma_intercept: sigma_a
+		sigma_slope:     sigma_b
+		chi2:            chi_2
+		r2:              r2
+		n:               xs.len
+	}
 }
 
 // top_k returns the `k` rows with the largest values in column `by`, in

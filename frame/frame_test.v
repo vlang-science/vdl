@@ -157,6 +157,58 @@ fn test_dataframe_outer_join_appends_right_only_rows() {
 	assert key.get_string(3)! == 'd' && emp.is_null(3) && size.get_i64(3)! == 7
 }
 
+fn test_dataframe_linear_regression() {
+	// Perfect line y = 1 + 2x.
+	perfect := new([
+		series.new_f64('x', [0.0, 1.0, 2.0, 3.0]),
+		series.new_f64('y', [1.0, 3.0, 5.0, 7.0]),
+	])!
+	fitp := perfect.linear_regression('x', 'y')!
+	assert math.abs(fitp.intercept - 1.0) < 1e-12
+	assert math.abs(fitp.slope - 2.0) < 1e-12
+	assert fitp.chi2 == 0.0 && fitp.r2 == 1.0 && fitp.n == 4
+
+	// Noisy line; values cross-checked against NumPy lstsq:
+	// intercept 0.15, slope 1.94, chi2 0.082, R² 0.9956613756613757.
+	noisy := new([
+		series.new_f64('x', [1.0, 2.0, 3.0, 4.0]),
+		series.new_f64('y', [2.1, 3.9, 6.2, 7.8]),
+	])!
+	fitn := noisy.linear_regression('x', 'y')!
+	assert math.abs(fitn.intercept - 0.15) < 1e-9
+	assert math.abs(fitn.slope - 1.94) < 1e-9
+	assert math.abs(fitn.chi2 - 0.082) < 1e-9
+	assert math.abs(fitn.r2 - 0.9956613756613757) < 1e-9
+	assert fitn.sigma_slope > 0.0 && fitn.sigma_intercept > 0.0
+
+	// Pairwise null deletion: the null-y row does not count.
+	with_null := new([
+		series.new_f64('x', [0.0, 1.0, 2.0, 3.0]),
+		series.new_f64_nullable('y', [1.0, 0.0, 5.0, 7.0], [true, false, true, true])!,
+	])!
+	fitw := with_null.linear_regression('x', 'y')!
+	assert fitw.n == 3 && math.abs(fitw.slope - 2.0) < 1e-12
+
+	// Error paths.
+	if _ := perfect.linear_regression('missing', 'y') {
+		assert false, 'expected error for unknown column'
+	}
+	const_x := new([
+		series.new_f64('x', [2.0, 2.0, 2.0]),
+		series.new_f64('y', [1.0, 2.0, 3.0]),
+	])!
+	if _ := const_x.linear_regression('x', 'y') {
+		assert false, 'expected error for zero-variance x'
+	}
+	str_col := new([
+		series.new_string('x', ['a', 'b']),
+		series.new_f64('y', [1.0, 2.0]),
+	])!
+	if _ := str_col.linear_regression('x', 'y') {
+		assert false, 'expected error for non-numeric x'
+	}
+}
+
 fn test_dataframe_top_and_bottom_k() {
 	df := new([
 		series.new_string('name', ['a', 'b', 'c', 'd', 'e']),
