@@ -102,8 +102,16 @@ pub:
 	inner &ExprBox
 }
 
+// CastExpr converts the inner expression's values to `target` dtype,
+// delegating to `series.Series.cast` at evaluation time.
+pub struct CastExpr {
+pub:
+	inner  &ExprBox
+	target series.DType
+}
+
 // Expr is a lazy expression AST node used for predicates and optimizer pushdown.
-pub type Expr = ColRef | LitF64 | LitI64 | LitStr | LitBool | BinaryExpr | UnaryExpr
+pub type Expr = ColRef | LitF64 | LitI64 | LitStr | LitBool | BinaryExpr | UnaryExpr | CastExpr
 
 // col constructs a column reference expression.
 pub fn col(name string) Expr {
@@ -249,6 +257,16 @@ pub fn div(left Expr, right Expr) Expr {
 	}
 }
 
+// cast builds a dtype conversion (`CAST(inner AS target)`), evaluated by
+// `series.Series.cast`: null positions are preserved and unconvertible
+// values are loud errors, exactly as in the eager API.
+pub fn cast(inner Expr, target series.DType) Expr {
+	return CastExpr{
+		inner:  &ExprBox{ expr: inner }
+		target: target
+	}
+}
+
 // not_expr builds a logical negation (`NOT inner`).
 pub fn not_expr(inner Expr) Expr {
 	return UnaryExpr{
@@ -301,6 +319,9 @@ pub fn (e Expr) str() string {
 				.is_not_null { '(${e.inner.expr.str()} IS NOT NULL)' }
 			}
 		}
+		CastExpr {
+			'CAST(${e.inner.expr.str()} AS ${e.target})'
+		}
 	}
 }
 
@@ -325,6 +346,9 @@ fn collect_expr_cols(e Expr, mut seen map[string]bool, mut out []string) {
 			collect_expr_cols(e.right.expr, mut seen, mut out)
 		}
 		UnaryExpr {
+			collect_expr_cols(e.inner.expr, mut seen, mut out)
+		}
+		CastExpr {
 			collect_expr_cols(e.inner.expr, mut seen, mut out)
 		}
 		else {}
@@ -432,6 +456,17 @@ pub fn (e Expr) eval_mask(df frame.DataFrame) ![]bool {
 				}
 			}
 		}
+		CastExpr {
+			s := e.eval_series(df)!
+			if s.dtype != .bool {
+				return error('lazy.Expr.eval_mask: cast to ${s.dtype} does not evaluate to boolean in `${e.str()}`')
+			}
+			mut mask := []bool{len: n}
+			for i in 0 .. n {
+				mask[i] = s.is_valid(i) && s.bool_data[i]
+			}
+			return mask
+		}
 		else {
 			return error('lazy.Expr.eval_mask: expression `${e.str()}` does not evaluate to boolean')
 		}
@@ -440,11 +475,57 @@ pub fn (e Expr) eval_mask(df frame.DataFrame) ![]bool {
 
 // eval evaluates a numeric expression across all rows of `df`, producing
 // an unnamed `f64` nullable Series. Nulls propagate through arithmetic;
-// division by a zero divisor yields null (SQL-like). Boolean, comparison
+// division by a zero divisor yields null (SQL-like). A top-level `cast`
+// returns the typed result of `eval_series` instead. Boolean, comparison
 // and string expressions are errors here; use `eval_mask` for predicates.
 pub fn (e Expr) eval(df frame.DataFrame) !series.Series {
+	if e is CastExpr {
+		return e.eval_series(df)
+	}
 	vals, valid := e.eval_numeric(df)!
 	return series.new_f64_nullable('', vals, valid)
+}
+
+// eval_series evaluates any expression to a typed Series: column
+// references keep their column (name included), literals become constant
+// columns, arithmetic follows `eval` (`f64`), boolean and comparison
+// expressions become non-null `bool` columns (rows where a comparison
+// involves a null are false, as in `eval_mask`), and casts delegate to
+// `series.Series.cast` (nulls preserved, unconvertible values error).
+pub fn (e Expr) eval_series(df frame.DataFrame) !series.Series {
+	n := df.height()
+	match e {
+		ColRef {
+			return df.column(e.name)!
+		}
+		LitF64 {
+			return series.new_f64_nullable('', []f64{len: n, init: e.val}, []bool{len: n, init: true})
+		}
+		LitI64 {
+			return series.new_i64_nullable('', []i64{len: n, init: e.val}, []bool{len: n, init: true})
+		}
+		LitStr {
+			return series.new_string_nullable('', []string{len: n, init: e.val}, []bool{len: n, init: true})
+		}
+		LitBool {
+			return series.new_bool_nullable('', []bool{len: n, init: e.val}, []bool{len: n, init: true})
+		}
+		CastExpr {
+			inner := e.inner.expr.eval_series(df)!
+			return inner.cast(e.target)!
+		}
+		BinaryExpr {
+			if e.op.is_arithmetic() {
+				return e.eval(df)
+			}
+			mask := e.eval_mask(df)!
+			return series.new_bool_nullable('', mask, []bool{len: n, init: true})
+		}
+		UnaryExpr {
+			mask := e.eval_mask(df)!
+			return series.new_bool_nullable('', mask, []bool{len: n, init: true})
+		}
+	}
 }
 
 // eval_numeric returns the per-row values and validity of a numeric
@@ -473,6 +554,21 @@ fn (e Expr) eval_numeric(df frame.DataFrame) !([]f64, []bool) {
 		}
 		LitI64 {
 			return []f64{len: n, init: f64(e.val)}, []bool{len: n, init: true}
+		}
+		CastExpr {
+			s := e.eval_series(df)!
+			if s.dtype != .f64 && s.dtype != .i64 {
+				return error('lazy.Expr.eval: cast to ${s.dtype} is not numeric in `${e.str()}`')
+			}
+			mut vals := []f64{len: n}
+			mut valid := []bool{len: n}
+			for i in 0 .. n {
+				if s.is_valid(i) {
+					valid[i] = true
+					vals[i] = if s.dtype == .f64 { s.f64_data[i] } else { f64(s.i64_data[i]) }
+				}
+			}
+			return vals, valid
 		}
 		BinaryExpr {
 			if !e.op.is_arithmetic() {

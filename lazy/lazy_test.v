@@ -133,6 +133,62 @@ fn test_lazy_arithmetic_inside_predicate() {
 	assert res.column('id')!.get_i64(0)! == 4
 }
 
+fn test_lazy_cast_expressions() {
+	df := frame.new([
+		series.new_i64('id', [i64(1), 2, 3]),
+		series.new_string('score_str', ['1.5', '2.5', 'bad']),
+		series.new_string_nullable('flag_str', ['true', 'false', 'true'], [
+			true,
+			true,
+			false,
+		])!,
+		series.new_f64_nullable('amount', [10.0, 20.0, 30.0], [true, false, true])!,
+	])!
+	// str() rendering and column discovery see through the cast.
+	assert cast(col('amount'), .string).str() == 'CAST(col(amount) AS string)'
+	assert cast(col('amount'), .string).referenced_columns() == ['amount']
+	// Top-level cast through with_columns: i64 -> string.
+	res := scan(df)
+		.with_columns([
+			NamedExpr{
+				name: 'id_str'
+				expr: cast(col('id'), .string)
+			},
+			NamedExpr{
+				name: 'amount_copy'
+				expr: cast(col('amount'), .f64)
+			},
+		])
+		.collect()!
+	assert res.column('id_str')!.dtype == .string
+	assert res.column('id_str')!.get_string(1)! == '2'
+	assert res.column('amount_copy')!.dtype == .f64
+	assert res.column('amount_copy')!.is_null(1)
+	// Cast inside arithmetic: amount (f64) cast to i64, plus id.
+	// Series.cast f64->i64 truncates toward zero: [10, NULL, 30] + [1, 2, 3].
+	sum := add(cast(col('amount'), .i64), col('id')).eval(df)!
+	assert sum.get_f64(0)! == 11.0
+	assert sum.is_null(1)
+	assert sum.get_f64(2)! == 33.0
+	// Cast to bool as a bare filter predicate; the null row is excluded.
+	kept := scan(df).filter(cast(col('flag_str'), .bool)).collect()!
+	assert kept.height() == 1
+	assert kept.column('id')!.get_i64(0)! == 1
+	// Parseable prefix casts fine; an unparseable value is a loud error.
+	good := frame.new([
+		series.new_string('s', ['1.5', '2.5']),
+	])!
+	assert cast(col('s'), .f64).eval(good)!.get_f64(1)! == 2.5
+	if _ := cast(col('score_str'), .f64).eval(df) {
+		assert false, 'expected cast error for unparseable value'
+	}
+	// Cast of a boolean expression produces a bool column via eval_series.
+	pred := gt(col('amount'), lit_f64(15.0)).eval_series(df)!
+	assert pred.dtype == .bool
+	assert !pred.get_bool(0)!
+	assert pred.get_bool(2)!
+}
+
 fn test_lazy_limit_blocks_filter_pushdown() {
 	df := sample_events_df()!
 	lf := scan(df)
