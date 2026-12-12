@@ -50,6 +50,9 @@ fn test_nullable_series_access_and_stats() {
 	assert math.abs(s.mean()! - 20.0) < 1e-12
 	assert s.min()! == 10.0
 	assert s.max()! == 30.0
+	// Valid values are [10, 20, 30]: median 20, sample std 10.
+	assert math.abs(s.median()! - 20.0) < 1e-12
+	assert math.abs(s.std()! - 10.0) < 1e-12
 
 	filled := s.fill_null_f64(20.0)!
 	assert filled.null_count() == 0

@@ -84,6 +84,31 @@ fn test_dataframe_sort_and_group_by() {
 	assert math.abs(gb.column('salary_sum')!.get_f64(1)! - 80.0) < 1e-12
 }
 
+fn test_dataframe_group_by_median_and_std() {
+	df := build_sample_df()!
+	gb := df.group_by(['dept'], [
+		AggSpec{
+			column: 'salary'
+			op:     .median
+		},
+		AggSpec{
+			column: 'salary'
+			op:     .std
+		},
+	])!
+	assert gb.height() == 3
+	// eng salaries [100, 120]: median 110, sample std sqrt(200).
+	assert math.abs(gb.column('salary_median')!.get_f64(0)! - 110.0) < 1e-12
+	assert math.abs(gb.column('salary_std')!.get_f64(0)! - math.sqrt(200.0)) < 1e-12
+	// sales has a single valid salary (80.0): median is that value and the
+	// sample std is null (pandas/Polars semantics for ddof=1).
+	assert math.abs(gb.column('salary_median')!.get_f64(1)! - 80.0) < 1e-12
+	assert gb.column('salary_std')!.is_null(1)
+	// ops has a single salary (90.0).
+	assert math.abs(gb.column('salary_median')!.get_f64(2)! - 90.0) < 1e-12
+	assert gb.column('salary_std')!.is_null(2)
+}
+
 fn test_dataframe_inner_and_left_join() {
 	left_df := new([
 		series.new_i64_nullable('user_id', [i64(1), 2, 0, 4], [true, true, false, true])!,

@@ -3,6 +3,7 @@ module frame
 import math
 import strings
 import vdl.series
+import vsl.stats
 
 // Field describes a named, typed column in a DataFrame Schema.
 pub struct Field {
@@ -106,6 +107,8 @@ pub enum AggOp {
 	min
 	max
 	count
+	median
+	std
 }
 
 // str returns the canonical lowercase name of an AggOp.
@@ -116,6 +119,8 @@ pub fn (op AggOp) str() string {
 		.min { 'min' }
 		.max { 'max' }
 		.count { 'count' }
+		.median { 'median' }
+		.std { 'std' }
 	}
 }
 
@@ -530,6 +535,36 @@ pub fn (df DataFrame) group_by(keys []string, aggs []AggSpec) !DataFrame {
 			continue
 		}
 
+		if a.op == .median || a.op == .std {
+			// Median and sample std need the group's values materialized;
+			// both delegate to `vsl.stats` (no duplicated statistics engine).
+			mut ovals := []f64{len: num_groups}
+			mut ovalid := []bool{len: num_groups}
+			for gid, rows in group_rows {
+				mut gvals := []f64{cap: rows.len}
+				for r in rows {
+					if src.is_null(r) {
+						continue
+					}
+					gvals << src.get_numeric_f64(r)!
+				}
+				if a.op == .median {
+					if gvals.len > 0 {
+						ovals[gid] = stats.quantile(gvals, 0.5)!
+						ovalid[gid] = true
+					}
+				} else if gvals.len >= 2 {
+					// Sample std (ddof=1); a single valid value stays null,
+					// matching pandas/Polars.
+					summary := stats.summarize_with_policy(gvals, 1, .reject)!
+					ovals[gid] = summary.stddev
+					ovalid[gid] = true
+				}
+			}
+			out_cols << series.new_f64_nullable(out_name, ovals, ovalid)!
+			continue
+		}
+
 		mut vals := []f64{len: num_groups}
 		mut valid := []bool{len: num_groups}
 		for gid, rows in group_rows {
@@ -571,6 +606,8 @@ pub fn (df DataFrame) group_by(keys []string, aggs []AggSpec) !DataFrame {
 					.min { min_v }
 					.max { max_v }
 					.count { f64(cnt) }
+					// Handled by the materialized branch above.
+					.median, .std { 0.0 }
 				}
 			}
 		}
