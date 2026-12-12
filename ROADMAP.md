@@ -16,5 +16,7 @@
 ## `v0.2.0` (Planned)
 - [ ] Streaming multi-batch Parquet row-group & chunked CSV reader
 - [ ] `Datetime` / `Timestamp` / `Decimal` logical types in Arrow IPC & Parquet
-- [ ] Expression arithmetic (`add`, `mul`, `cast`) and hash-based multi-column join optimizations
+- [x] Expression arithmetic in `lazy` (`add`, `sub_`, `mul`, `div`, `Expr.eval`,
+      `with_columns` derived columns; div-by-zero yields null)
+- [ ] Expression `cast` and hash-based multi-column join optimizations
 - [ ] Cross-tool PyArrow/Parquet golden binary fixture interoperability tests in CI

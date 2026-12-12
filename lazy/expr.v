@@ -4,7 +4,8 @@ import strings
 import vdl.frame
 import vdl.series
 
-// BinOp enumerates binary comparison and boolean operators in lazy expressions.
+// BinOp enumerates binary comparison, boolean and arithmetic operators in
+// lazy expressions.
 pub enum BinOp {
 	eq
 	ne
@@ -14,6 +15,10 @@ pub enum BinOp {
 	ge
 	and
 	or
+	add
+	sub
+	mul
+	div
 }
 
 // str returns the symbolic SQL-like operator string.
@@ -27,7 +32,15 @@ pub fn (op BinOp) str() string {
 		.ge { '>=' }
 		.and { 'AND' }
 		.or { 'OR' }
+		.add { '+' }
+		.sub { '-' }
+		.mul { '*' }
+		.div { '/' }
 	}
+}
+
+fn (op BinOp) is_arithmetic() bool {
+	return op in [.add, .sub, .mul, .div]
 }
 
 // UnOp enumerates unary predicates in lazy expressions.
@@ -194,6 +207,43 @@ pub fn and_expr(left Expr, right Expr) Expr {
 pub fn or_expr(left Expr, right Expr) Expr {
 	return BinaryExpr{
 		op:    .or
+		left:  &ExprBox{ expr: left }
+		right: &ExprBox{ expr: right }
+	}
+}
+
+// add builds a numeric addition (`left + right`).
+pub fn add(left Expr, right Expr) Expr {
+	return BinaryExpr{
+		op:    .add
+		left:  &ExprBox{ expr: left }
+		right: &ExprBox{ expr: right }
+	}
+}
+
+// sub_ builds a numeric subtraction (`left - right`).
+pub fn sub_(left Expr, right Expr) Expr {
+	return BinaryExpr{
+		op:    .sub
+		left:  &ExprBox{ expr: left }
+		right: &ExprBox{ expr: right }
+	}
+}
+
+// mul builds a numeric multiplication (`left * right`).
+pub fn mul(left Expr, right Expr) Expr {
+	return BinaryExpr{
+		op:    .mul
+		left:  &ExprBox{ expr: left }
+		right: &ExprBox{ expr: right }
+	}
+}
+
+// div builds a numeric division (`left / right`); a zero divisor yields
+// null (see `Expr.eval`).
+pub fn div(left Expr, right Expr) Expr {
+	return BinaryExpr{
+		op:    .div
 		left:  &ExprBox{ expr: left }
 		right: &ExprBox{ expr: right }
 	}
@@ -388,6 +438,76 @@ pub fn (e Expr) eval_mask(df frame.DataFrame) ![]bool {
 	}
 }
 
+// eval evaluates a numeric expression across all rows of `df`, producing
+// an unnamed `f64` nullable Series. Nulls propagate through arithmetic;
+// division by a zero divisor yields null (SQL-like). Boolean, comparison
+// and string expressions are errors here; use `eval_mask` for predicates.
+pub fn (e Expr) eval(df frame.DataFrame) !series.Series {
+	vals, valid := e.eval_numeric(df)!
+	return series.new_f64_nullable('', vals, valid)
+}
+
+// eval_numeric returns the per-row values and validity of a numeric
+// expression (`ColRef` of an `f64`/`i64` column, numeric literals, and
+// arithmetic combinations thereof).
+fn (e Expr) eval_numeric(df frame.DataFrame) !([]f64, []bool) {
+	n := df.height()
+	match e {
+		ColRef {
+			c := df.column(e.name)!
+			if c.dtype != .f64 && c.dtype != .i64 {
+				return error('lazy.Expr.eval: column `${e.name}` must be numeric, got ${c.dtype}')
+			}
+			mut vals := []f64{len: n}
+			mut valid := []bool{len: n}
+			for i in 0 .. n {
+				if c.is_valid(i) {
+					valid[i] = true
+					vals[i] = if c.dtype == .f64 { c.f64_data[i] } else { f64(c.i64_data[i]) }
+				}
+			}
+			return vals, valid
+		}
+		LitF64 {
+			return []f64{len: n, init: e.val}, []bool{len: n, init: true}
+		}
+		LitI64 {
+			return []f64{len: n, init: f64(e.val)}, []bool{len: n, init: true}
+		}
+		BinaryExpr {
+			if !e.op.is_arithmetic() {
+				return error('lazy.Expr.eval: operator `${e.op}` is not arithmetic')
+			}
+			lv, lvalid := e.left.expr.eval_numeric(df)!
+			rv, rvalid := e.right.expr.eval_numeric(df)!
+			mut vals := []f64{len: n}
+			mut valid := []bool{len: n}
+			for i in 0 .. n {
+				if !lvalid[i] || !rvalid[i] {
+					continue
+				}
+				match e.op {
+					.add { vals[i] = lv[i] + rv[i] }
+					.sub { vals[i] = lv[i] - rv[i] }
+					.mul { vals[i] = lv[i] * rv[i] }
+					.div {
+						if rv[i] == 0.0 {
+							continue
+						}
+						vals[i] = lv[i] / rv[i]
+					}
+					else { return error('lazy.Expr.eval: operator `${e.op}` is not arithmetic') }
+				}
+				valid[i] = true
+			}
+			return vals, valid
+		}
+		else {
+			return error('lazy.Expr.eval: expression `${e.str()}` is not numeric')
+		}
+	}
+}
+
 fn eval_comparison(df frame.DataFrame, op BinOp, left Expr, right Expr) ![]bool {
 	n := df.height()
 	mut mask := []bool{len: n}
@@ -403,15 +523,24 @@ fn eval_comparison(df frame.DataFrame, op BinOp, left Expr, right Expr) ![]bool 
 		}
 		return mask
 	}
-	if left is ColRef {
+	if left is ColRef && !(right is ColRef) && !(right is BinaryExpr) {
 		c := df.column(left.name)!
 		return eval_col_vs_lit(c, op, right, false)
 	}
-	if right is ColRef {
+	if right is ColRef && !(left is ColRef) && !(left is BinaryExpr) {
 		c := df.column(right.name)!
 		return eval_col_vs_lit(c, op, left, true)
 	}
-	return error('lazy.eval_comparison: comparison must reference at least one column')
+	// General numeric path: arithmetic expressions and numeric literals on
+	// either side. Null on either side compares false, as in the fast paths.
+	lv, lvalid := left.eval_numeric(df)!
+	rv, rvalid := right.eval_numeric(df)!
+	for i in 0 .. n {
+		if lvalid[i] && rvalid[i] {
+			mask[i] = cmp_f64(lv[i], rv[i], op)
+		}
+	}
+	return mask
 }
 
 fn eval_col_vs_lit(c series.Series, op BinOp, lit Expr, swap bool) ![]bool {

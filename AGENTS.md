@@ -26,7 +26,7 @@ on `vlang-science/vdl`. Read it together with [`docs/ARCHITECTURE.md`](docs/ARCH
 | `series/` | `DType`, LSB-first `ValidityBitmap`, typed nullable `Series` (`f64`, `i64`, `string`, `bool`) | Reuses `vsl.la` & `vsl.stats` |
 | `frame/` | `Schema`, `Field`, `DataFrame` (`select`, `filter`, `with_column`, `sort`, `top_k`/`bottom_k`, `group_by`, hash `inner`/`left`/`outer` `join`) | Zero-alloc `RowView` |
 | `io/` | Bounded CSV & JSONL, Apache Arrow IPC Stream/File (`ARROW1`), Parquet subset (`PAR1`, Thrift compact, `PLAIN`/`RLE_DICTIONARY`, `UNCOMPRESSED`/`SNAPPY`/`ZSTD`) | Primary `vdl.io` package (`io/codecs/` kept as compat alias) |
-| `lazy/` | `Expr`, `LazyFrame`, `LogicalPlan` (`Scan -> Filter -> Project -> Aggregate -> Limit`), predicate pushdown & projection pruning, `explain()` | Never pushes filters below `Limit` |
+| `lazy/` | `Expr` (comparisons, boolean, arithmetic `+ - * /`), `LazyFrame`, `LogicalPlan` (`Scan -> Filter -> Project -> Aggregate -> Limit`, `WithColumns`), predicate pushdown & projection pruning, `explain()` | Never pushes filters below `Limit` |
 | `interop/` | `vlib/x/dataframe` round-trip, `vsl.la.Matrix[f64]` / `[]f64`, optional `-d vdl_vtl` `vtl.Tensor[f64]` bridge | Acyclic boundary |
 | `vector/` | `VectorTable` cosine/L2 similarity search + typed metadata filtering for RAG/AI | Reuses `vsl.la` norms/dot |
 | `examples/` | 3+ standalone runnable `main.v` programs + `examples/README.md` | Compiled & run by `bin/test` |

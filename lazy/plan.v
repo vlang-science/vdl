@@ -48,8 +48,29 @@ pub:
 	n     int
 }
 
-// LogicalPlan represents a relational query plan tree (`Scan -> Filter -> Project -> Aggregate -> Limit`).
-pub type LogicalPlan = ScanPlan | FilterPlan | ProjectPlan | AggregatePlan | LimitPlan
+// NamedExpr binds an output column name to the expression producing it.
+pub struct NamedExpr {
+pub:
+	name string
+	expr Expr
+}
+
+// WithColumnsPlan adds or replaces columns computed by `exprs` over `input`.
+// Expressions evaluate sequentially: later ones may reference columns
+// produced by earlier ones in the same node.
+pub struct WithColumnsPlan {
+pub:
+	input &PlanBox
+	exprs []NamedExpr
+}
+
+// LogicalPlan represents a relational query plan tree (`Scan -> Filter -> Project -> Aggregate -> Limit`, with `WithColumns` derivations).
+pub type LogicalPlan = ScanPlan
+	| FilterPlan
+	| ProjectPlan
+	| AggregatePlan
+	| LimitPlan
+	| WithColumnsPlan
 
 // LazyFrame builds and optimizes a lazy query over a `frame.DataFrame`.
 pub struct LazyFrame {
@@ -95,6 +116,17 @@ pub fn (lf LazyFrame) group_by_agg(keys []string, aggs []frame.AggSpec) LazyFram
 			input: &PlanBox{ plan: lf.plan }
 			keys:  keys.clone()
 			aggs:  aggs.clone()
+		}
+	}
+}
+
+// with_columns appends a `WithColumnsPlan` node deriving new columns (or
+// replacing existing ones) from numeric expressions.
+pub fn (lf LazyFrame) with_columns(exprs []NamedExpr) LazyFrame {
+	return LazyFrame{
+		plan: WithColumnsPlan{
+			input: &PlanBox{ plan: lf.plan }
+			exprs: exprs.clone()
 		}
 	}
 }
@@ -207,6 +239,41 @@ fn push_predicates(plan LogicalPlan, pending []Expr) LogicalPlan {
 			}
 			return res
 		}
+		WithColumnsPlan {
+			// Predicates referencing a produced column must stay above
+			// this node; the rest may be pushed below it.
+			mut produced := map[string]bool{}
+			for ne in plan.exprs {
+				produced[ne.name] = true
+			}
+			mut pushable := []Expr{}
+			mut keep_above := []Expr{}
+			for p in pending {
+				mut uses_produced := false
+				for c in p.referenced_columns() {
+					if c in produced {
+						uses_produced = true
+					}
+				}
+				if uses_produced {
+					keep_above << p
+				} else {
+					pushable << p
+				}
+			}
+			inner := push_predicates(plan.input.plan, pushable)
+			mut res := LogicalPlan(WithColumnsPlan{
+				input: &PlanBox{ plan: inner }
+				exprs: plan.exprs.clone()
+			})
+			if combined_above := combine_conjunctions(keep_above) {
+				res = FilterPlan{
+					input:     &PlanBox{ plan: res }
+					predicate: combined_above
+				}
+			}
+			return res
+		}
 	}
 }
 
@@ -295,6 +362,60 @@ fn prune_projections(plan LogicalPlan, required []string) LogicalPlan {
 				n:     plan.n
 			}
 		}
+		WithColumnsPlan {
+			if required.len == 0 {
+				inner := prune_projections(plan.input.plan, required)
+				return WithColumnsPlan{
+					input: &PlanBox{ plan: inner }
+					exprs: plan.exprs.clone()
+				}
+			}
+			// Keep only the expressions needed downstream, closing over
+			// produced-column dependencies between them.
+			mut produced := map[string]int{}
+			for i, ne in plan.exprs {
+				produced[ne.name] = i
+			}
+			mut keep := []bool{len: plan.exprs.len}
+			mut child_req := []string{}
+			for r in required {
+				if r in produced {
+					keep[produced[r]] = true
+				} else if r !in child_req {
+					child_req << r
+				}
+			}
+			mut changed := true
+			for changed {
+				changed = false
+				for i, ne in plan.exprs {
+					if !keep[i] {
+						continue
+					}
+					for c in ne.expr.referenced_columns() {
+						if c in produced {
+							if !keep[produced[c]] {
+								keep[produced[c]] = true
+								changed = true
+							}
+						} else if c !in child_req {
+							child_req << c
+						}
+					}
+				}
+			}
+			mut kept_exprs := []NamedExpr{}
+			for i, ne in plan.exprs {
+				if keep[i] {
+					kept_exprs << ne
+				}
+			}
+			inner := prune_projections(plan.input.plan, child_req)
+			return WithColumnsPlan{
+				input: &PlanBox{ plan: inner }
+				exprs: kept_exprs
+			}
+		}
 	}
 }
 
@@ -351,6 +472,14 @@ fn format_plan_node(plan LogicalPlan, depth int, mut sb strings.Builder) {
 			sb.write_string('${indent}Limit(${plan.n})\n')
 			format_plan_node(plan.input.plan, depth + 1, mut sb)
 		}
+		WithColumnsPlan {
+			mut parts := []string{cap: plan.exprs.len}
+			for ne in plan.exprs {
+				parts << '${ne.name} = ${ne.expr.str()}'
+			}
+			sb.write_string('${indent}WithColumns([${parts.join(', ')}])\n')
+			format_plan_node(plan.input.plan, depth + 1, mut sb)
+		}
 	}
 }
 
@@ -392,6 +521,17 @@ fn execute_plan(plan LogicalPlan) !frame.DataFrame {
 		LimitPlan {
 			df := execute_plan(plan.input.plan)!
 			return df.head(plan.n)
+		}
+		WithColumnsPlan {
+			mut df := execute_plan(plan.input.plan)!
+			for ne in plan.exprs {
+				if ne.name.trim_space().len == 0 {
+					return error('lazy.with_columns: column name must not be empty')
+				}
+				computed := ne.expr.eval(df)!
+				df = df.with_column(computed.with_name(ne.name))!
+			}
+			return df
 		}
 	}
 }

@@ -66,6 +66,73 @@ fn test_lazy_aggregate_pushdown_rule() {
 	assert res.column('amount_sum')!.get_f64(1)! == 40.0
 }
 
+fn test_lazy_arithmetic_eval_nulls_and_div_zero() {
+	df := sample_events_df()!
+	// amount: [10, 25, NULL, 40, 15, 30]; doubled: [20, 50, NULL, 80, 30, 60].
+	doubled := mul(col('amount'), lit_f64(2.0)).eval(df)!
+	assert doubled.dtype == .f64
+	assert doubled.get_f64(0)! == 20.0
+	assert doubled.is_null(2)
+	// amount / id: [10, 12.5, NULL, 10, 3, 5].
+	ratio := div(col('amount'), col('id')).eval(df)!
+	assert math.abs(ratio.get_f64(1)! - 12.5) < 1e-12
+	// Division by a literal zero yields null everywhere (documented).
+	by_zero := div(col('amount'), lit_f64(0.0)).eval(df)!
+	assert by_zero.null_count() == 6
+	// String columns are not numeric.
+	if _ := add(col('region'), lit_f64(1.0)).eval(df) {
+		assert false, 'expected error for string column arithmetic'
+	}
+}
+
+fn test_lazy_with_columns_filter_and_pruning() {
+	df := sample_events_df()!
+	lf := scan(df)
+		.with_columns([
+			NamedExpr{
+				name: 'double_amount'
+				expr: mul(col('amount'), lit_f64(2.0))
+			},
+			NamedExpr{
+				name: 'quadruple_amount'
+				expr: mul(col('double_amount'), lit_f64(2.0))
+			},
+			NamedExpr{
+				name: 'unused_col'
+				expr: add(col('id'), lit_i64(100))
+			},
+		])
+		.filter(gt(col('double_amount'), lit_f64(35.0)))
+		.select(['id', 'quadruple_amount'])
+
+	exp := lf.explain()
+	// Filter on the derived column stays above WithColumns; the unused
+	// derived column is pruned by projection pruning.
+	fpos := exp.index('Filter((col(double_amount) > 35.0))') or { -1 }
+	wpos := exp.index('WithColumns([') or { -1 }
+	assert fpos >= 0 && wpos > fpos
+	assert exp.contains('double_amount = (col(amount) * 2.0)')
+	assert !exp.contains('unused_col')
+
+	res := lf.collect()!
+	assert res.column_names() == ['id', 'quadruple_amount']
+	// double_amount > 35 -> amounts 25, 40, 30 (ids 2, 4, 6); quadrupled.
+	assert res.height() == 3
+	assert res.column('id')!.get_i64(0)! == 2
+	assert res.column('quadruple_amount')!.get_f64(0)! == 100.0
+	assert res.column('quadruple_amount')!.get_f64(2)! == 120.0
+}
+
+fn test_lazy_arithmetic_inside_predicate() {
+	df := sample_events_df()!
+	// amount + 10 > 40 keeps amounts 40 (id 4) only; the NULL row is false.
+	res := scan(df)
+		.filter(gt(add(col('amount'), lit_f64(10.0)), lit_f64(40.0)))
+		.collect()!
+	assert res.height() == 1
+	assert res.column('id')!.get_i64(0)! == 4
+}
+
 fn test_lazy_limit_blocks_filter_pushdown() {
 	df := sample_events_df()!
 	lf := scan(df)
