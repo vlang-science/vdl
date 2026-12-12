@@ -93,6 +93,33 @@ fn test_csv_roundtrip_and_bounds() {
 	assert false
 }
 
+fn test_csv_inference_backfill_and_shapes() {
+	// Integers first, then a float: dtype must widen to f64 and the
+	// earlier integer rows must keep their values (deferred f64 parse).
+	df := from_csv('v\n1\n2\n3.5\n')!
+	assert df.column('v')!.dtype == .f64
+	assert df.column('v')!.get_f64(0)! == 1.0
+	assert df.column('v')!.get_f64(1)! == 2.0
+	assert df.column('v')!.get_f64(2)! == 3.5
+	// Float-shaped first cell (scientific notation) stays f64.
+	df2 := from_csv('v\n1e3\n2\n')!
+	assert df2.column('v')!.dtype == .f64
+	assert df2.column('v')!.get_f64(0)! == 1000.0
+	assert df2.column('v')!.get_f64(1)! == 2.0
+	// Whitespace-padded cells still infer numeric; mixed case bools too.
+	df3 := from_csv('a,b\n 42 ,TRUE\n7,False\n')!
+	assert df3.column('a')!.dtype == .i64
+	assert df3.column('a')!.get_i64(0)! == 42
+	assert df3.column('b')!.dtype == .bool
+	assert df3.column('b')!.get_bool(0)!
+	assert !df3.column('b')!.get_bool(1)!
+	// No-header mode names columns positionally.
+	df4 := from_csv('1,x\n2,y\n', has_header: false)!
+	assert df4.height() == 2
+	assert df4.column('column_0')!.dtype == .i64
+	assert df4.column('column_1')!.dtype == .string
+}
+
 fn test_jsonl_roundtrip_and_error() {
 	jsonl := '{"id":1,"name":"alice","score":9.5,"active":true}\n{"id":2,"name":null,"score":7.0,"active":false}\n'
 	df := from_jsonl(jsonl)!
