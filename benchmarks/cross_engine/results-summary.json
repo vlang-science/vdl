@@ -4,93 +4,93 @@
     "duckdb": {
       "query": {
         "reps": 11,
-        "median_ms": 10.587,
-        "iqr_ms": 0.209,
-        "min_ms": 10.437,
-        "max_ms": 11.066
+        "median_ms": 10.721,
+        "iqr_ms": 0.133,
+        "min_ms": 10.595,
+        "max_ms": 27.019
       },
       "read": {
         "reps": 11,
-        "median_ms": 140.006,
-        "iqr_ms": 0.949,
-        "min_ms": 138.536,
-        "max_ms": 145.819
+        "median_ms": 151.226,
+        "iqr_ms": 6.575,
+        "min_ms": 141.347,
+        "max_ms": 253.323
       },
       "sort10": {
         "reps": 11,
-        "median_ms": 1.13,
-        "iqr_ms": 0.053,
-        "min_ms": 1.101,
-        "max_ms": 1.394
+        "median_ms": 1.127,
+        "iqr_ms": 0.068,
+        "min_ms": 1.105,
+        "max_ms": 16.524
       }
     },
     "pandas": {
       "query": {
         "reps": 11,
-        "median_ms": 17.646,
-        "iqr_ms": 1.736,
-        "min_ms": 16.641,
-        "max_ms": 27.589
+        "median_ms": 32.827,
+        "iqr_ms": 2.278,
+        "min_ms": 30.643,
+        "max_ms": 61.554
       },
       "read": {
         "reps": 11,
-        "median_ms": 60.433,
-        "iqr_ms": 6.411,
-        "min_ms": 58.503,
-        "max_ms": 81.51
+        "median_ms": 82.341,
+        "iqr_ms": 8.795,
+        "min_ms": 75.528,
+        "max_ms": 103.017
       },
       "sort10": {
         "reps": 11,
-        "median_ms": 72.665,
-        "iqr_ms": 3.155,
-        "min_ms": 69.795,
-        "max_ms": 75.208
+        "median_ms": 92.841,
+        "iqr_ms": 3.899,
+        "min_ms": 87.46,
+        "max_ms": 112.303
       }
     },
     "polars": {
       "query": {
         "reps": 11,
-        "median_ms": 12.795,
-        "iqr_ms": 0.967,
-        "min_ms": 12.516,
-        "max_ms": 17.581
+        "median_ms": 17.65,
+        "iqr_ms": 2.701,
+        "min_ms": 14.497,
+        "max_ms": 86.817
       },
       "read": {
         "reps": 11,
-        "median_ms": 52.084,
-        "iqr_ms": 0.971,
-        "min_ms": 51.42,
-        "max_ms": 62.129
+        "median_ms": 57.953,
+        "iqr_ms": 2.354,
+        "min_ms": 55.312,
+        "max_ms": 205.526
       },
       "sort10": {
         "reps": 11,
-        "median_ms": 58.362,
-        "iqr_ms": 1.656,
-        "min_ms": 57.412,
-        "max_ms": 67.951
+        "median_ms": 68.716,
+        "iqr_ms": 3.505,
+        "min_ms": 64.834,
+        "max_ms": 86.021
       }
     },
     "vdl": {
       "query": {
         "reps": 11,
-        "median_ms": 62.1,
-        "iqr_ms": 0.367,
-        "min_ms": 61.474,
-        "max_ms": 101.055
+        "median_ms": 65.736,
+        "iqr_ms": 0.99,
+        "min_ms": 65.317,
+        "max_ms": 89.021
       },
       "read": {
         "reps": 11,
-        "median_ms": 1478.123,
-        "iqr_ms": 215.438,
-        "min_ms": 1345.806,
-        "max_ms": 1750.294
+        "median_ms": 843.263,
+        "iqr_ms": 158.71,
+        "min_ms": 773.267,
+        "max_ms": 1011.915
       },
       "sort10": {
         "reps": 11,
-        "median_ms": 158.614,
-        "iqr_ms": 3.089,
-        "min_ms": 157.537,
-        "max_ms": 191.327
+        "median_ms": 161.097,
+        "iqr_ms": 2.358,
+        "min_ms": 158.621,
+        "max_ms": 194.024
       }
     }
   }
