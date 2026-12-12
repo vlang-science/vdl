@@ -134,6 +134,52 @@ fn test_dataframe_inner_and_left_join() {
 	assert !left_joined.column('score')!.is_null(0)
 }
 
+fn test_dataframe_outer_join_appends_right_only_rows() {
+	left_df := new([
+		series.new_string('dept_id', ['a', 'b', 'c']),
+		series.new_string('employee', ['Ann', 'Bo', 'Cy']),
+	])!
+	right_df := new([
+		series.new_string('dept_id', ['a', 'b', 'd']),
+		series.new_i64('size', [i64(10), 12, 7]),
+	])!
+	joined := left_df.join(right_df, 'dept_id', how: .outer)!
+	// a, b matched; c left-only; d right-only.
+	assert joined.height() == 4
+	key := joined.column('dept_id')!
+	emp := joined.column('employee')!
+	size := joined.column('size')!
+	assert key.get_string(0)! == 'a' && size.get_i64(0)! == 10
+	assert key.get_string(1)! == 'b' && emp.get_string(1)! == 'Bo' && size.get_i64(1)! == 12
+	// Left-only row: right side null.
+	assert key.get_string(2)! == 'c' && size.is_null(2)
+	// Right-only row: left side null, key coalesced from the right.
+	assert key.get_string(3)! == 'd' && emp.is_null(3) && size.get_i64(3)! == 7
+}
+
+fn test_dataframe_outer_join_duplicates_and_null_keys() {
+	left_df := new([
+		series.new_i64_nullable('id', [i64(1), 1, 0], [true, true, false])!,
+		series.new_string('lv', ['x', 'y', 'z']),
+	])!
+	right_df := new([
+		series.new_i64_nullable('id', [i64(1), 0], [true, false])!,
+		series.new_string('rv', ['p', 'q']),
+	])!
+	joined := left_df.join(right_df, 'id', how: .outer)!
+	// Two left rows match one right row; both null keys stay unmatched.
+	assert joined.height() == 4
+	key := joined.column('id')!
+	lv := joined.column('lv')!
+	rv := joined.column('rv')!
+	assert key.get_i64(0)! == 1 && rv.get_string(0)! == 'p'
+	assert key.get_i64(1)! == 1 && rv.get_string(1)! == 'p'
+	// Left row with null key: left-only, key stays null.
+	assert key.is_null(2) && lv.get_string(2)! == 'z' && rv.is_null(2)
+	// Right row with null key: right-only, key stays null.
+	assert key.is_null(3) && lv.is_null(3) && rv.get_string(3)! == 'q'
+}
+
 fn test_dataframe_error_paths() {
 	bad := new([
 		series.new_i64('a', [i64(1), 2]),
