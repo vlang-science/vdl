@@ -217,6 +217,26 @@ fn test_arrow_stream_reads_pyarrow_golden() {
 	assert_dfs_equal(golden_expected_df()!, df)!
 }
 
+fn test_parquet_reads_pyarrow_int32_float32_goldens() {
+	// INT32 widens to i64 and FLOAT to f64, losslessly, PLAIN and
+	// dictionary encoded. All float values are exact in both widths.
+	for raw in [$embed_file('testdata/golden_int32_float32.parquet'),
+		$embed_file('testdata/golden_int32_float32_dict.parquet')] {
+		df := from_parquet(raw.to_bytes())!
+		assert df.height() == 4
+		i32c := df.column('i32')!
+		f32c := df.column('f32')!
+		assert i32c.dtype == .i64 && f32c.dtype == .f64
+		assert i32c.get_i64(0)! == 2147483647
+		assert i32c.get_i64(1)! == -2147483648
+		assert i32c.is_null(2) && f32c.is_null(2)
+		assert i32c.get_i64(3)! == -1
+		assert f32c.get_f64(0)! == 1.5
+		assert f32c.get_f64(1)! == -0.25
+		assert f32c.get_f64(3)! == 16777216.0
+	}
+}
+
 fn test_parquet_reads_all_pages_of_multipage_chunk() {
 	// PyArrow wrote 4000 rows with data_page_size=256, so each column chunk
 	// spans many data pages. Reading only the first page used to return
