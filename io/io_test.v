@@ -180,3 +180,39 @@ fn test_parquet_all_null_column_with_dictionary_encoding() {
 	decoded := from_parquet(raw)!
 	assert_dfs_equal(df, decoded)!
 }
+
+// Golden interop fixtures written by PyArrow 26.0.1 (see
+// testdata/gen_golden.py). Unlike the round-trips above, these prove the
+// readers accept files produced by an independent implementation.
+fn golden_expected_df() !frame.DataFrame {
+	return frame.new([
+		series.new_i64_nullable('i', [i64(1), -2, 0, 4000000000], [true, true, false, true])!,
+		series.new_f64_nullable('f', [1.5, -0.25, 0.0, 3.0], [true, true, false, true])!,
+		series.new_string_nullable('s', ['alpha', '', 'gamma', ''], [true, false, true, true])!,
+		series.new_bool_nullable('b', [true, false, false, true], [true, true, false, true])!,
+	])
+}
+
+fn test_parquet_reads_pyarrow_golden_plain() {
+	raw := $embed_file('testdata/golden.parquet')
+	df := from_parquet(raw.to_bytes())!
+	assert_dfs_equal(golden_expected_df()!, df)!
+}
+
+fn test_parquet_reads_pyarrow_golden_snappy_dict() {
+	raw := $embed_file('testdata/golden_snappy_dict.parquet')
+	df := from_parquet(raw.to_bytes())!
+	assert_dfs_equal(golden_expected_df()!, df)!
+}
+
+fn test_arrow_file_reads_pyarrow_golden() {
+	raw := $embed_file('testdata/golden.arrow')
+	df := from_arrow_file(raw.to_bytes())!
+	assert_dfs_equal(golden_expected_df()!, df)!
+}
+
+fn test_arrow_stream_reads_pyarrow_golden() {
+	raw := $embed_file('testdata/golden.arrows')
+	df := from_arrow_stream(raw.to_bytes())!
+	assert_dfs_equal(golden_expected_df()!, df)!
+}
