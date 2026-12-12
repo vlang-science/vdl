@@ -26,9 +26,11 @@ mis-decoded).
 
 ## Unsupported Features (Rejected with Explicit Errors)
 
-- Nested structs, lists, maps (group columns, `REPEATED` repetition type / `max_repetition_level > 0`)
+- Nested structs, lists, maps (group columns, `REPEATED` repetition
+  type / `max_repetition_level > 0`)
 - `DATA_PAGE_V2`, `INT96`, `FIXED_LEN_BYTE_ARRAY`
-- Value encodings other than PLAIN/dictionary (`DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT`, ...)
+- Value encodings other than PLAIN/dictionary (`DELTA_BINARY_PACKED`,
+  `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT`, ...)
 - Compression codecs `GZIP`, `LZ4`, `LZ4_RAW`, `BROTLI`, `LZO`
 - Column-level encryption or bloom filters
 - `DECIMAL` logical type is **not** scaled: values come back as the raw
