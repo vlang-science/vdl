@@ -724,6 +724,27 @@ pub fn (s Series) max() !f64 {
 	return summary.max
 }
 
+// median returns the median of valid numeric values using `vsl.stats.quantile`
+// (Type 7 linear interpolation, the NumPy/SciPy default).
+pub fn (s Series) median() !f64 {
+	vals := s.non_null_f64s()!
+	if vals.len == 0 {
+		return error('series `${s.name}`: cannot compute median on zero valid numeric elements')
+	}
+	return stats.quantile(vals, 0.5)
+}
+
+// std returns the sample standard deviation (ddof=1, the pandas/Polars
+// default) of valid numeric values using `vsl.stats`.
+pub fn (s Series) std() !f64 {
+	vals := s.non_null_f64s()!
+	if vals.len < 2 {
+		return error('series `${s.name}`: cannot compute sample std on fewer than two valid numeric elements')
+	}
+	summary := stats.summarize_with_policy(vals, 1, .reject)!
+	return summary.stddev
+}
+
 // summarize computes descriptive statistics over valid numeric values via `vsl.stats.summarize_with_policy`.
 pub fn (s Series) summarize(ddof int) !stats.Summary {
 	vals := s.non_null_f64s()!
