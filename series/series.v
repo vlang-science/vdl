@@ -724,14 +724,23 @@ pub fn (s Series) max() !f64 {
 	return summary.max
 }
 
-// median returns the median of valid numeric values using `vsl.stats.quantile`
-// (Type 7 linear interpolation, the NumPy/SciPy default).
-pub fn (s Series) median() !f64 {
+// quantile returns the `p`-quantile (0 <= p <= 1) of valid numeric values
+// using `vsl.stats.quantile` (Type 7 linear interpolation, the NumPy/SciPy
+// default). Null values are skipped.
+pub fn (s Series) quantile(p f64) !f64 {
+	if p < 0.0 || p > 1.0 || math.is_nan(p) {
+		return error('series `${s.name}`: quantile p must be in [0, 1], got ${p}')
+	}
 	vals := s.non_null_f64s()!
 	if vals.len == 0 {
-		return error('series `${s.name}`: cannot compute median on zero valid numeric elements')
+		return error('series `${s.name}`: cannot compute quantile on zero valid numeric elements')
 	}
-	return stats.quantile(vals, 0.5)
+	return stats.quantile(vals, p)
+}
+
+// median returns the median of valid numeric values (`quantile(0.5)`).
+pub fn (s Series) median() !f64 {
+	return s.quantile(0.5)
 }
 
 // std returns the sample standard deviation (ddof=1, the pandas/Polars

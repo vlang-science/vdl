@@ -157,6 +157,36 @@ fn test_dataframe_outer_join_appends_right_only_rows() {
 	assert key.get_string(3)! == 'd' && emp.is_null(3) && size.get_i64(3)! == 7
 }
 
+fn test_dataframe_top_and_bottom_k() {
+	df := new([
+		series.new_string('name', ['a', 'b', 'c', 'd', 'e']),
+		series.new_f64_nullable('score', [30.0, 0.0, 10.0, 20.0, 20.0], [true, false, true, true,
+			true])!,
+	])!
+	top := df.top_k('score', 2)!
+	assert top.height() == 2
+	// Descending; the tie at 20 keeps original order (d before e).
+	assert top.column('name')!.get_string(0)! == 'a'
+	assert top.column('name')!.get_string(1)! == 'd'
+
+	bottom := df.bottom_k('score', 2)!
+	assert bottom.height() == 2
+	assert bottom.column('name')!.get_string(0)! == 'c'
+	assert bottom.column('name')!.get_string(1)! == 'd'
+
+	// Null rows are never returned, even when k exceeds the eligible count.
+	all_top := df.top_k('score', 99)!
+	assert all_top.height() == 4
+	assert df.top_k('score', 0)!.height() == 0
+
+	if _ := df.top_k('score', -1) {
+		assert false, 'expected error for k < 0'
+	}
+	if _ := df.bottom_k('missing', 1) {
+		assert false, 'expected error for unknown column'
+	}
+}
+
 fn test_dataframe_outer_join_duplicates_and_null_keys() {
 	left_df := new([
 		series.new_i64_nullable('id', [i64(1), 1, 0], [true, true, false])!,

@@ -24,7 +24,7 @@ on `vlang-science/vdl`. Read it together with [`docs/ARCHITECTURE.md`](docs/ARCH
 | Path | Responsibility | Notes |
 |---|---|---|
 | `series/` | `DType`, LSB-first `ValidityBitmap`, typed nullable `Series` (`f64`, `i64`, `string`, `bool`) | Reuses `vsl.la` & `vsl.stats` |
-| `frame/` | `Schema`, `Field`, `DataFrame` (`select`, `filter`, `with_column`, `sort`, `group_by`, hash `inner`/`left`/`outer` `join`) | Zero-alloc `RowView` |
+| `frame/` | `Schema`, `Field`, `DataFrame` (`select`, `filter`, `with_column`, `sort`, `top_k`/`bottom_k`, `group_by`, hash `inner`/`left`/`outer` `join`) | Zero-alloc `RowView` |
 | `io/` | Bounded CSV & JSONL, Apache Arrow IPC Stream/File (`ARROW1`), Parquet subset (`PAR1`, Thrift compact, `PLAIN`/`RLE_DICTIONARY`, `UNCOMPRESSED`/`SNAPPY`/`ZSTD`) | Primary `vdl.io` package (`io/codecs/` kept as compat alias) |
 | `lazy/` | `Expr`, `LazyFrame`, `LogicalPlan` (`Scan -> Filter -> Project -> Aggregate -> Limit`), predicate pushdown & projection pruning, `explain()` | Never pushes filters below `Limit` |
 | `interop/` | `vlib/x/dataframe` round-trip, `vsl.la.Matrix[f64]` / `[]f64`, optional `-d vdl_vtl` `vtl.Tensor[f64]` bridge | Acyclic boundary |
