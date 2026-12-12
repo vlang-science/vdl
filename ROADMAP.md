@@ -18,5 +18,7 @@
 - [ ] `Datetime` / `Timestamp` / `Decimal` logical types in Arrow IPC & Parquet
 - [x] Expression arithmetic in `lazy` (`add`, `sub_`, `mul`, `div`, `Expr.eval`,
       `with_columns` derived columns; div-by-zero yields null)
-- [ ] Expression `cast` and hash-based multi-column join optimizations
+- [x] Expression `cast` in `lazy` (`cast(expr, dtype)`, `Expr.eval_series`;
+      delegates to `Series.cast`, composes with arithmetic and predicates)
+- [ ] Hash-based multi-column join optimizations
 - [ ] Cross-tool PyArrow/Parquet golden binary fixture interoperability tests in CI
