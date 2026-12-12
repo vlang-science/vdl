@@ -59,6 +59,29 @@ fn test_nullable_series_access_and_stats() {
 	assert math.abs(filled.sum()! - 80.0) < 1e-12
 }
 
+fn test_series_quantile_type7() {
+	// NumPy reference for [40, 10, 30, 20] (Type 7): 10, 17.5, 25, 32.5, 40.
+	s := new_f64('v', [40.0, 10.0, 30.0, 20.0])
+	assert math.abs(s.quantile(0.0)! - 10.0) < 1e-12
+	assert math.abs(s.quantile(0.25)! - 17.5) < 1e-12
+	assert math.abs(s.quantile(0.5)! - 25.0) < 1e-12
+	assert math.abs(s.quantile(0.75)! - 32.5) < 1e-12
+	assert math.abs(s.quantile(1.0)! - 40.0) < 1e-12
+	assert math.abs(s.quantile(0.5)! - s.median()!) < 1e-12
+
+	// Nulls are skipped: valid values [10, 30] -> q0.5 = 20.
+	sn := new_f64_nullable('v', [10.0, 0.0, 30.0], [true, false, true])!
+	assert math.abs(sn.quantile(0.5)! - 20.0) < 1e-12
+
+	// Out-of-range p errors instead of returning a value.
+	if _ := s.quantile(-0.1) {
+		assert false, 'expected error for p < 0'
+	}
+	if _ := s.quantile(1.1) {
+		assert false, 'expected error for p > 1'
+	}
+}
+
 fn test_series_null_get_fails() {
 	s := new_i64_nullable('id', [i64(1), 0], [true, false])!
 	s.get_i64(1) or {

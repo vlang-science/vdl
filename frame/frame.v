@@ -414,6 +414,41 @@ pub fn (df DataFrame) sort(by string, asc bool) !DataFrame {
 	return df.take(order)
 }
 
+// top_k returns the `k` rows with the largest values in column `by`, in
+// descending order. Rows where `by` is null are never returned; `k` larger
+// than the number of non-null rows returns all of them. Ties keep the
+// original row order (the `sort_indices` ordering).
+pub fn (df DataFrame) top_k(by string, k int) !DataFrame {
+	return df.extreme_k(by, k, false, 'top_k')
+}
+
+// bottom_k returns the `k` rows with the smallest values in column `by`, in
+// ascending order. Null exclusion and tie behavior match `top_k`.
+pub fn (df DataFrame) bottom_k(by string, k int) !DataFrame {
+	return df.extreme_k(by, k, true, 'bottom_k')
+}
+
+fn (df DataFrame) extreme_k(by string, k int, asc bool, op string) !DataFrame {
+	idx := df.col_index[by] or {
+		return error('frame.DataFrame.${op}: unknown column `${by}`')
+	}
+	if k < 0 {
+		return error('frame.DataFrame.${op}: k must be >= 0, got ${k}')
+	}
+	col := df.columns[idx]
+	order := col.sort_indices(asc)
+	mut picked := []int{cap: k}
+	for r in order {
+		if picked.len >= k {
+			break
+		}
+		if !col.is_null(r) {
+			picked << r
+		}
+	}
+	return df.take(picked)
+}
+
 fn encode_group_key(key_cols []series.Series, row int) string {
 	if key_cols.len == 1 {
 		c := key_cols[0]
