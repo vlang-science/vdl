@@ -29,10 +29,10 @@ check-md:
 	cd "$(VMODULES_PARENT)" && VJOBS=1 $(V) -no-parallel -cc gcc check-md -hide-warnings ./vdl
 
 audit-docs:
-	python3 tools/audit_public_docs.py --root . --summary
+	$(V) run tools/audit_public_docs.vsh --root . --summary
 
 danger-test:
 	node --test .github/danger/dangerfile.test.mjs
 
 bench:
-	python3 benchmarks/run_benchmarks.py
+	$(V) run benchmarks/run_benchmarks.vsh

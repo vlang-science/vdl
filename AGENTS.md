@@ -32,7 +32,7 @@ on `vlang-science/vdl`. Read it together with [`docs/ARCHITECTURE.md`](docs/ARCH
 | `examples/` | 3+ standalone runnable `main.v` programs + `examples/README.md` | Compiled & run by `bin/test` |
 | `benchmarks/` | Reproducible `-prod` single-core (`taskset -c 0`) benchmarks vs `vlib/x/dataframe` & Python | Warm-up outside timing |
 | `docs/` | `ARCHITECTURE.md`, `PARQUET_SUBSET.md`, `ARROW_IPC.md` | Format contracts |
-| `bin/`, `tools/`, `.github/` | Sequential `bin/test`, `audit_public_docs.py`, Danger.js, CI/Lint workflows | Governance parity |
+| `bin/`, `tools/`, `.github/` | Sequential `bin/test`, `audit_public_docs.vsh`, Danger.js, CI/Lint workflows | Governance parity |
 
 Do **not** introduce new top-level directories or `*/v.mod` submodules without updating this map,
 `docs/ARCHITECTURE.md`, and `knownTopLevelDirs` in `.github/danger/danger-core.mjs`.
@@ -55,7 +55,7 @@ Check `pgrep -a -x v || true` before invoking V, and run from `~/.vmodules/` und
 ```bash
 ./vdl/bin/test
 ./vdl/bin/test --prod
-python3 vdl/tools/audit_public_docs.py --root vdl --summary
+v run vdl/tools/audit_public_docs.vsh --root vdl --summary
 node --test vdl/.github/danger/dangerfile.test.mjs
-python3 vdl/benchmarks/run_benchmarks.py
+v run vdl/benchmarks/run_benchmarks.vsh
 ```

@@ -101,7 +101,7 @@ fn main() {
 
 - Examples: `examples/dataframe_etl`, `examples/arrow_parquet_lazy`, `examples/rag_vector_interop`
 - Benchmarks (`-prod`, `taskset -c 0`): [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md)
-  (`python3 benchmarks/run_benchmarks.py`)
+  (`v run benchmarks/run_benchmarks.vsh`)
 - PNG logo asset: [`assets/vdl-logo.png`](assets/vdl-logo.png)
 
 ## Verification
@@ -109,7 +109,7 @@ fn main() {
 ```bash
 ./bin/test
 ./bin/test --prod
-python3 tools/audit_public_docs.py --summary
+v run tools/audit_public_docs.vsh --summary
 node --test .github/danger/dangerfile.test.mjs
 ```
 

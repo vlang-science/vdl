@@ -18,7 +18,7 @@ Closes #
 
 ## Verification Checklist
 - [ ] `v fmt -verify` passes on changed `.v` files
-- [ ] `python3 tools/audit_public_docs.py --summary` reports `missing_public_docs=0`
+- [ ] `v run tools/audit_public_docs.vsh --summary` reports `missing_public_docs=0`
 - [ ] Sequential package tests (`./bin/test`) pass locally (default and `--prod`)
 - [ ] `v check-md -hide-warnings` passes on modified Markdown files
 - [ ] `node --test .github/danger/dangerfile.test.mjs` passes
