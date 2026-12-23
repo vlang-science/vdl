@@ -1,6 +1,7 @@
 module io
 
 import encoding.csv
+import strconv
 
 const fast_path_corpus = [
 	'a,b\n1,2\n',
@@ -95,4 +96,24 @@ fn test_fast_csv_path_requires_plain_input() {
 	assert !can_scan_csv_fast('a,b\r1,2', `,`, `#`)
 	assert !can_scan_csv_fast('a,b\n', `\n`, `#`)
 	assert !can_scan_csv_fast('a,b\n', `,`, `,`)
+}
+
+fn test_fast_decimal_parsers_match_strconv() {
+	// Whenever the fast path accepts a literal it must agree bit-for-bit with
+	// the reference parser; the fallback covers everything it rejects.
+	floats := ['0', '-0.0', '1', '-1', '1.5', '-2.25', '123456789.123456789', '1e10', '1.5e-3',
+		'nan', 'inf', '9007199254740993', '0.00000000000000000000001', '123456789012345678901234567890',
+		'.5', '1.', '+3.5', 'abc', '']
+	for s in floats {
+		if v := parse_f64_fast(s) {
+			assert v == strconv.atof64(s)!, 'fast f64 differs for `${s}`'
+		}
+	}
+	ints := ['0', '-1', '42', '+7', '9223372036854775807', '-9223372036854775808',
+		'999999999999999999999', 'x', '', '-']
+	for s in ints {
+		if v := parse_i64_fast(s) {
+			assert v == strconv.parse_int(s, 10, 64)!, 'fast i64 differs for `${s}`'
+		}
+	}
 }

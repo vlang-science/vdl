@@ -271,7 +271,7 @@ fn build_inferred_series(name string, raw []string, valid []bool, infer bool) !s
 			// parse_int can never succeed on a float-shaped token.
 			if has_float_marker(trimmed) {
 				can_i64 = false
-			} else if v := strconv.parse_int(trimmed, 10, 64) {
+			} else if v := parse_i64(trimmed) {
 				if i64_vals.len == 0 {
 					i64_vals = []i64{len: n}
 				}
@@ -298,7 +298,7 @@ fn build_inferred_series(name string, raw []string, valid []bool, infer bool) !s
 							f64_vals[j] = if iv >= -9007199254740992 && iv <= 9007199254740992 {
 								f64(iv)
 							} else {
-								strconv.atof64(trim_cell(raw[j])) or {
+								parse_f64(trim_cell(raw[j])) or {
 									can_f64 = false
 									0.0
 								}
@@ -311,7 +311,7 @@ fn build_inferred_series(name string, raw []string, valid []bool, infer bool) !s
 					f64_deferred = false
 				}
 				if can_f64 {
-					if v := strconv.atof64(trimmed) {
+					if v := parse_f64(trimmed) {
 						if f64_vals.len == 0 {
 							f64_vals = []f64{len: n}
 						}
@@ -336,6 +336,108 @@ fn build_inferred_series(name string, raw []string, valid []bool, infer bool) !s
 		return series.new_f64_nullable(name, f64_vals, valid)
 	}
 	return series.new_string_nullable(name, raw, valid)
+}
+
+// f64_pow10 holds exact powers of ten (5^22 < 2^53, so every entry is
+// representable exactly in f64).
+const f64_pow10 = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14,
+	1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
+
+// parse_f64_fast parses an optional sign, digits and an optional fraction with
+// no exponent. It returns none when the literal needs the full strconv path
+// (exponent, more than 22 fraction digits, or a mantissa above 2^53). When it
+// succeeds the result is correctly rounded: the mantissa and the power of ten
+// are exact in f64, so the single IEEE division rounds the exact decimal value
+// once.
+fn parse_f64_fast(s string) ?f64 {
+	mut i := 0
+	neg := s.len > 0 && s[0] == `-`
+	if neg {
+		i++
+	} else if s.len > 0 && s[0] == `+` {
+		i++
+	}
+	mut mant := u64(0)
+	mut frac := 0
+	mut any := false
+	for i < s.len && s[i] >= `0` && s[i] <= `9` {
+		mant = mant * 10 + u64(s[i] - `0`)
+		i++
+		any = true
+		if mant > 9_007_199_254_740_992 {
+			return none
+		}
+	}
+	if i < s.len && s[i] == `.` {
+		i++
+		for i < s.len && s[i] >= `0` && s[i] <= `9` {
+			mant = mant * 10 + u64(s[i] - `0`)
+			frac++
+			i++
+			any = true
+			if mant > 9_007_199_254_740_992 {
+				return none
+			}
+		}
+	}
+	if !any || i != s.len || frac > 22 {
+		return none
+	}
+	mut v := f64(mant)
+	if frac > 0 {
+		v = v / f64_pow10[frac]
+	}
+	return if neg { -v } else { v }
+}
+
+// parse_i64_fast parses a base-10 signed integer with at most 18 digits
+// (which cannot overflow i64). Longer inputs fall back to strconv.
+fn parse_i64_fast(s string) ?i64 {
+	if s.len == 0 {
+		return none
+	}
+	mut i := 0
+	neg := s[0] == `-`
+	if neg || s[0] == `+` {
+		i++
+	}
+	if i == s.len {
+		return none
+	}
+	mut digits := 0
+	mut v := i64(0)
+	for ; i < s.len; i++ {
+		c := s[i]
+		if c < `0` || c > `9` {
+			return none
+		}
+		v = v * 10 + i64(c - `0`)
+		digits++
+		if digits > 18 {
+			return none
+		}
+	}
+	return if neg { -v } else { v }
+}
+
+// parse_f64 parses a cell as f64, preferring the fast decimal path and falling
+// back to strconv for exponents and extreme magnitudes.
+fn parse_f64(s string) ?f64 {
+	if v := parse_f64_fast(s) {
+		return v
+	}
+	v := strconv.atof64(s) or { return none }
+	return v
+}
+
+// parse_i64 parses a cell as i64, preferring the fast digit loop and falling
+// back to strconv for overflow edge cases.
+fn parse_i64(s string) ?i64 {
+	if v := parse_i64_fast(s) {
+		return v
+	}
+	v := strconv.parse_int(s, 10, 64) or { return none }
+	return v
 }
 
 // trim_cell is trim_space without allocating when the cell has no
@@ -369,10 +471,11 @@ fn has_float_marker(s string) bool {
 }
 
 // is_null_token reports whether `cell` exactly matches a configured null
-// token. A linear scan over a handful of short tokens beats hashing each cell.
+// token. Length is compared first: most cells are not null, and this skips
+// tokens that cannot match without a string comparison.
 fn is_null_token(cell string, tokens []string) bool {
 	for tok in tokens {
-		if cell == tok {
+		if tok.len == cell.len && cell == tok {
 			return true
 		}
 	}
