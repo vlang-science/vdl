@@ -29,7 +29,7 @@ and reproduction steps.
 ## Running Locally
 
 ```bash
-python3 vdl/benchmarks/run_benchmarks.py
+v run vdl/benchmarks/run_benchmarks.vsh
 ```
 
 All V compiler runs execute from `~/.vmodules/` under `flock` + `systemd-run` (`2G` RAM,

@@ -9,7 +9,7 @@ Measured on **2026-12-11** with pinned single-core execution (`taskset -c 0`) an
 - **Python / NumPy:** `Python 3.14.10` / `NumPy 2.5.5`
 - **VDL build flags:** `v -no-parallel -cc gcc -prod -cflags -fno-lto`
 - **Pinning:** `taskset -c 0`, `VJOBS=1`, `systemd-run` (`MemoryMax=2G`, `MemorySwapMax=0`)
-- **Reproduce:** `python3 benchmarks/run_benchmarks.py`
+- **Reproduce:** `v run benchmarks/run_benchmarks.vsh`
 
 ## Results (`100,000` Synthetic Rows)
 

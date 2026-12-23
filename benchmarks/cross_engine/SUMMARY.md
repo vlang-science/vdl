@@ -11,7 +11,7 @@ raw data in `raw.csv`. Fixture is a pure function of the row index
 | sort desc, take 10 | 161 ms | 93 ms | 69 ms | 1.1 ms (*) |
 
 Checksums are **identical across all four engines** (group counts and sum(y)
-to 6 dp; top-10 ids) — verified by `summarize.py`, which fails on mismatch.
+to 6 dp; top-10 ids) -- verified by `summarize.vsh`, which fails on mismatch.
 
 ## Honest reading
 
@@ -41,5 +41,5 @@ python3 gen_fixture.py  # needs pyarrow; also pandas, polars, duckdb for bench_p
 v -prod -o vdl/benchmarks/cross_engine/bench_vdl vdl/benchmarks/cross_engine/bench_vdl.v
 taskset -c 0 ./bench_vdl fixture_1e6.csv 11 >> raw.csv
 for e in polars duckdb pandas; do taskset -c 0 python bench_py.py 11 $e >> raw.csv; done
-python summarize.py raw.csv results-summary.json
+v run summarize.vsh raw.csv results-summary.json
 ```

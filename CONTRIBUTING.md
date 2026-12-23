@@ -17,7 +17,7 @@ without a linked issue are automatically closed by `.github/workflows/danger.yml
 ```bash
 v -no-parallel -cc gcc fmt -verify ./vdl
 v -no-parallel -cc gcc check-md -hide-warnings ./vdl
-python3 vdl/tools/audit_public_docs.py --root vdl --summary
+v run vdl/tools/audit_public_docs.vsh --root vdl --summary
 node --test vdl/.github/danger/dangerfile.test.mjs
 ./vdl/bin/test
 ./vdl/bin/test --prod
