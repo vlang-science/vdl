@@ -14,6 +14,7 @@ const parquet_magic = 'PAR1'.bytes()
 const pq_codec_uncompressed = i32(0)
 const pq_codec_snappy = i32(1)
 const pq_codec_gzip = i32(2)
+const pq_codec_lz4 = i32(5)
 const pq_codec_zstd = i32(6)
 const pq_codec_lz4_raw = i32(7)
 
@@ -21,9 +22,11 @@ const pq_codec_lz4_raw = i32(7)
 const pq_type_boolean = i32(0)
 const pq_type_int32 = i32(1)
 const pq_type_int64 = i32(2)
+const pq_type_int96 = i32(3)
 const pq_type_float = i32(4)
 const pq_type_double = i32(5)
 const pq_type_byte_array = i32(6)
+const pq_type_fixed_len_byte_array = i32(7)
 
 // Parquet RepetitionType identifiers.
 const pq_rep_required = i32(0)
@@ -33,7 +36,11 @@ const pq_rep_repeated = i32(2)
 // Parquet Encoding identifiers.
 const pq_enc_plain = i32(0)
 const pq_enc_rle = i32(3)
+const pq_enc_delta_binary_packed = i32(5)
+const pq_enc_delta_length_byte_array = i32(6)
+const pq_enc_delta_byte_array = i32(7)
 const pq_enc_rle_dictionary = i32(8)
+const pq_enc_byte_stream_split = i32(9)
 
 // Parquet PageType identifiers.
 const pq_page_data = i32(0)
@@ -65,6 +72,7 @@ struct PqSchemaElem {
 	name           string
 	has_type       bool
 	pq_type        i32
+	type_length    i32
 	has_rep        bool
 	rep_type       i32
 	num_children   i32
@@ -300,13 +308,15 @@ fn series_dtype_to_pq(dtype series.DType) i32 {
 }
 
 // pq_schema_to_dtype maps Parquet physical types to Series dtypes. INT32
-// widens to i64 and FLOAT widens to f64 (both lossless).
+// widens to i64, FLOAT widens to f64 (both lossless), INT96 is returned as
+// i64 nanoseconds since the Unix epoch (see decode_plain_i64_phys), and
+// FIXED_LEN_BYTE_ARRAY is returned as its raw bytes in a string column.
 fn pq_schema_to_dtype(elem PqSchemaElem) !series.DType {
 	return match elem.pq_type {
 		pq_type_boolean { series.DType.bool }
-		pq_type_int32, pq_type_int64 { series.DType.i64 }
+		pq_type_int32, pq_type_int64, pq_type_int96 { series.DType.i64 }
 		pq_type_float, pq_type_double { series.DType.f64 }
-		pq_type_byte_array { series.DType.string }
+		pq_type_byte_array, pq_type_fixed_len_byte_array { series.DType.string }
 		else {
 			error('io.from_parquet: unsupported Parquet physical type ${elem.pq_type} on `${elem.name}`')
 		}
@@ -321,6 +331,38 @@ fn compress_pq_page(raw []u8, codec ParquetCompression) ![]u8 {
 	}
 }
 
+// GzipCollector bounds gzip inflation to the page's declared size.
+struct GzipCollector {
+	limit int
+mut:
+	out     []u8
+	aborted bool
+}
+
+fn collect_gzip_chunk(chunk []u8, userdata voidptr) int {
+	mut collector := unsafe { &GzipCollector(userdata) }
+	if collector.out.len + chunk.len > collector.limit {
+		collector.aborted = true
+		return 0 // abort: the page would exceed its declared size
+	}
+	collector.out << chunk
+	return chunk.len
+}
+
+// gzip_decompress_bounded inflates a gzip stream but aborts as soon as the
+// output would exceed `limit`, so a small crafted member cannot allocate an
+// arbitrary amount before the declared page size is checked.
+fn gzip_decompress_bounded(compressed []u8, limit int) ![]u8 {
+	mut collector := GzipCollector{
+		limit: limit
+	}
+	gzip.decompress_with_callback(compressed, collect_gzip_chunk, &collector)!
+	if collector.aborted {
+		return error('io.from_parquet: GZIP output exceeds declared page size ${limit}')
+	}
+	return collector.out
+}
+
 fn decompress_pq_page(compressed []u8, uncompressed_size int, codec i32) ![]u8 {
 	if uncompressed_size < 0 {
 		return error('io.from_parquet: negative uncompressed_page_size ${uncompressed_size}')
@@ -333,7 +375,8 @@ fn decompress_pq_page(compressed []u8, uncompressed_size int, codec i32) ![]u8 {
 	out := match codec {
 		pq_codec_uncompressed { compressed }
 		pq_codec_snappy { snappy.decompress(compressed)! }
-		pq_codec_gzip { gzip.decompress(compressed)! }
+		pq_codec_gzip { gzip_decompress_bounded(compressed, uncompressed_size)! }
+		pq_codec_lz4 { lz4_decompress_compat(compressed, uncompressed_size)! }
 		pq_codec_lz4_raw { lz4_raw_decompress(compressed, uncompressed_size)! }
 		pq_codec_zstd { zstd.decompress(compressed)! }
 		else { return error('io.from_parquet: unsupported Parquet codec id=${codec}') }
@@ -344,11 +387,16 @@ fn decompress_pq_page(compressed []u8, uncompressed_size int, codec i32) ![]u8 {
 	return out
 }
 
-// lz4_raw_decompress decodes one LZ4 block (the raw block format behind
-// Parquet's LZ4_RAW codec). `expected` is the header's uncompressed size and
-// bounds every literal and match copy.
-fn lz4_raw_decompress(src []u8, expected int) ![]u8 {
-	mut out := []u8{cap: expected}
+// lz4_block_decode decodes one LZ4 block. `limit` bounds every literal and
+// match copy so a crafted block cannot expand past the caller's budget; the
+// decoded length may be smaller (a frame block has no per-block size field).
+// lz4_block_decode_into decodes one LZ4 block, appending to `out`. Matches may
+// reach into bytes already present in `out` (needed for linked frame blocks),
+// and `limit` bounds the total output length.
+fn lz4_block_decode_into(src []u8, mut out []u8, limit int) ! {
+	if limit < 0 {
+		return error('io.from_parquet: negative LZ4 output limit')
+	}
 	mut pos := 0
 	for pos < src.len {
 		token := src[pos]
@@ -369,7 +417,7 @@ fn lz4_raw_decompress(src []u8, expected int) ![]u8 {
 		if pos + lit_len > src.len {
 			return error('io.from_parquet: truncated LZ4 literals')
 		}
-		if out.len + lit_len > expected {
+		if out.len + lit_len > limit {
 			return error('io.from_parquet: LZ4 literals exceed declared page size')
 		}
 		out << src[pos..pos + lit_len]
@@ -399,13 +447,153 @@ fn lz4_raw_decompress(src []u8, expected int) ![]u8 {
 				more = b == 255
 			}
 		}
-		if out.len + match_len > expected {
+		if out.len + match_len > limit {
 			return error('io.from_parquet: LZ4 match exceeds declared page size')
 		}
 		start := out.len - offset
 		for i in 0 .. match_len {
 			// Overlapping matches read bytes appended earlier in this loop.
 			out << out[start + i]
+		}
+	}
+}
+
+// lz4_block_decode decodes one independent LZ4 block.
+fn lz4_block_decode(src []u8, limit int) ![]u8 {
+	mut out := []u8{cap: limit}
+	lz4_block_decode_into(src, mut out, limit)!
+	return out
+}
+
+// lz4_raw_decompress decodes one LZ4 block (the raw block format behind
+// Parquet's LZ4_RAW codec). `expected` is the header's uncompressed size.
+fn lz4_raw_decompress(src []u8, expected int) ![]u8 {
+	out := lz4_block_decode(src, expected)!
+	if out.len != expected {
+		return error('io.from_parquet: LZ4 decompressed ${out.len} bytes, header declares ${expected}')
+	}
+	return out
+}
+
+// big_endian_u32_at reads a big-endian u32 without depending on vlib helpers.
+fn big_endian_u32_at(src []u8, pos int) u32 {
+	return u32(src[pos]) << 24 | u32(src[pos + 1]) << 16 | u32(src[pos + 2]) << 8 | u32(src[pos + 3])
+}
+
+// lz4_decompress_compat decodes the three framings historically written under
+// Parquet's LZ4 codec: the LZ4 frame format, Hadoop's block framing, and bare
+// LZ4 blocks (some parquet-cpp releases wrote those with codec id 5).
+fn lz4_decompress_compat(src []u8, expected int) ![]u8 {
+	if src.len >= 4 && src[0] == 0x04 && src[1] == 0x22 && src[2] == 0x4D && src[3] == 0x18 {
+		return lz4_frame_decompress(src, expected)
+	}
+	if src.len >= 8 {
+		// Hadoop framing starts with the block's original size, which can
+		// never exceed the page size, followed by the compressed size.
+		orig := int(big_endian_u32_at(src, 0))
+		comp := int(big_endian_u32_at(src, 4))
+		if orig > 0 && orig <= expected && comp > 0 && comp <= src.len - 8 {
+			return lz4_hadoop_decompress(src, expected)
+		}
+	}
+	return lz4_raw_decompress(src, expected)
+}
+
+// lz4_frame_decompress decodes the LZ4 frame format (magic 0x184D2204).
+// Checksums are skipped: they validate integrity, not the decoded bytes.
+fn lz4_frame_decompress(src []u8, expected int) ![]u8 {
+	if src.len < 7 {
+		return error('io.from_parquet: truncated LZ4 frame header')
+	}
+	mut pos := 4
+	flg := src[pos]
+	pos++
+	pos++ // BD byte (block size limits; the page size bounds us instead)
+	if (flg >> 6) != 1 {
+		return error('io.from_parquet: unsupported LZ4 frame version')
+	}
+	if (flg & 0x08) != 0 {
+		pos += 8 // content size
+	}
+	if (flg & 0x01) != 0 {
+		pos += 4 // dictionary id
+	}
+	pos++ // header checksum
+	block_checksum := (flg & 0x10) != 0
+	content_checksum := (flg & 0x04) != 0
+	// Linked blocks (FLG bit 5 clear) may reference earlier blocks' output.
+	block_independent := (flg & 0x20) != 0
+	mut out := []u8{cap: expected}
+	for {
+		if pos + 4 > src.len {
+			return error('io.from_parquet: truncated LZ4 frame block header')
+		}
+		size_raw := binary.little_endian_u32_at(src, pos)
+		pos += 4
+		if size_raw == 0 {
+			break
+		}
+		uncompressed := (size_raw & 0x80000000) != 0
+		size := int(size_raw & 0x7fffffff)
+		if pos + size > src.len {
+			return error('io.from_parquet: LZ4 frame block exceeds input')
+		}
+		if uncompressed {
+			if out.len + size > expected {
+				return error('io.from_parquet: LZ4 frame exceeds declared page size')
+			}
+			out << src[pos..pos + size]
+		} else if block_independent {
+			block_out := lz4_block_decode(src[pos..pos + size], expected - out.len)!
+			out << block_out
+		} else {
+			lz4_block_decode_into(src[pos..pos + size], mut out, expected)!
+		}
+		pos += size
+		if block_checksum {
+			pos += 4
+		}
+	}
+	if content_checksum {
+		pos += 4
+	}
+	if out.len != expected {
+		return error('io.from_parquet: LZ4 frame decompressed ${out.len} bytes, header declares ${expected}')
+	}
+	return out
+}
+
+// lz4_hadoop_decompress decodes Hadoop's LZ4 block framing:
+// <4-byte BE original length> then <4-byte BE compressed length><block> repeats.
+fn lz4_hadoop_decompress(src []u8, expected int) ![]u8 {
+	mut out := []u8{cap: expected}
+	mut pos := 0
+	for pos + 4 <= src.len {
+		orig := int(big_endian_u32_at(src, pos))
+		pos += 4
+		if orig <= 0 {
+			break
+		}
+		if out.len + orig > expected {
+			return error('io.from_parquet: Hadoop LZ4 block exceeds declared page size')
+		}
+		mut produced := 0
+		for produced < orig {
+			if pos + 4 > src.len {
+				return error('io.from_parquet: truncated Hadoop LZ4 block header')
+			}
+			comp := int(big_endian_u32_at(src, pos))
+			pos += 4
+			if comp <= 0 || pos + comp > src.len {
+				return error('io.from_parquet: invalid Hadoop LZ4 block length ${comp}')
+			}
+			block := lz4_block_decode(src[pos..pos + comp], orig - produced)!
+			if block.len == 0 {
+				return error('io.from_parquet: Hadoop LZ4 block produced no output')
+			}
+			out << block
+			produced += block.len
+			pos += comp
 		}
 	}
 	if out.len != expected {
@@ -598,6 +786,164 @@ fn read_uvarint_from(src []u8, start int) !(u32, int) {
 		shift += 7
 	}
 	return error('io.parquet: invalid uvarint in RLE stream')
+}
+
+// PqByteReader is a bounds-checked cursor over an encoded Parquet payload.
+struct PqByteReader {
+	data []u8
+mut:
+	pos int
+}
+
+fn (mut r PqByteReader) read_u8() !u8 {
+	if r.pos >= r.data.len {
+		return error('io.from_parquet: unexpected end of encoded values')
+	}
+	b := r.data[r.pos]
+	r.pos++
+	return b
+}
+
+fn (mut r PqByteReader) read_uvarint() !u64 {
+	mut val := u64(0)
+	mut shift := u32(0)
+	for {
+		b := r.read_u8()!
+		if shift >= 64 {
+			return error('io.from_parquet: varint overflow')
+		}
+		val |= u64(b & 0x7f) << shift
+		if (b & 0x80) == 0 {
+			return val
+		}
+		shift += 7
+	}
+	return val
+}
+
+fn (mut r PqByteReader) read_zigzag_i64() !i64 {
+	u := r.read_uvarint()!
+	return i64(u >> 1) ^ -i64(u & 1)
+}
+
+// decode_delta_binary_packed decodes the DELTA_BINARY_PACKED encoding used for
+// INT32/INT64 values. The header carries the first value; every block stores a
+// min-delta plus bit-packed deltas in fixed-size miniblocks. The final block is
+// padded: its unused miniblocks still carry a bit-width byte but no data, so
+// every header byte is consumed to leave `r.pos` at the end of the stream.
+fn decode_delta_binary_packed(mut r PqByteReader, count int) ![]i64 {
+	if count == 0 {
+		return []i64{}
+	}
+	block_size := int(r.read_uvarint()!)
+	mini_per_block := int(r.read_uvarint()!)
+	total := int(r.read_uvarint()!)
+	first := r.read_zigzag_i64()!
+	if block_size <= 0 || mini_per_block <= 0 || block_size % mini_per_block != 0 {
+		return error('io.from_parquet: invalid DELTA_BINARY_PACKED header (block=${block_size}, miniblocks=${mini_per_block})')
+	}
+	// The spec requires a multiple of 128 values per block and a multiple of
+	// 32 per miniblock. The upper bound keeps a crafted header from sizing
+	// massive allocations or loop counts; real writers use 128..4096.
+	if block_size % 128 != 0 || block_size > 1_048_576 || (block_size / mini_per_block) % 32 != 0 {
+		return error('io.from_parquet: unsupported DELTA_BINARY_PACKED layout (block=${block_size}, miniblocks=${mini_per_block})')
+	}
+	if total != count {
+		return error('io.from_parquet: DELTA_BINARY_PACKED declares ${total} values, expected ${count}')
+	}
+	values_per_mini := block_size / mini_per_block
+	mut out := []i64{cap: count}
+	out << first
+	mut current := first
+	for out.len < total {
+		min_delta := r.read_zigzag_i64()!
+		// All miniblock bit widths of a block come before the miniblock
+		// bodies. Widths of unneeded trailing miniblocks are still present
+		// and carry no body, so only inspect widths that will be read.
+		mut widths := []int{cap: mini_per_block}
+		for _ in 0 .. mini_per_block {
+			widths << int(r.read_u8()!)
+		}
+		for m in 0 .. mini_per_block {
+			remaining := total - out.len
+			if remaining <= 0 {
+				continue
+			}
+			bit_width := widths[m]
+			if bit_width > 64 {
+				return error('io.from_parquet: invalid DELTA_BINARY_PACKED bit width ${bit_width}')
+			}
+			// The last miniblock is padded to a full miniblock body, so
+			// always unpack `values_per_mini` values and only keep the ones
+			// still needed; reading fewer would desync the stream. u128
+			// holds the leftover bits for bit widths above 56 without
+			// losing any to the accumulator's width.
+			mut bit_buf := u128(0)
+			mut bits := 0
+			for _ in 0 .. values_per_mini {
+				for bits < bit_width {
+					b := r.read_u8()!
+					bit_buf |= u128(b) << u32(bits)
+					bits += 8
+				}
+				mask := (u128(1) << u32(bit_width)) - 1
+				delta := u64(bit_buf & mask)
+				bit_buf >>= u32(bit_width)
+				bits -= bit_width
+				if out.len < total {
+					// Two's-complement wrap-around is the specified behaviour
+					// for overflowing deltas; V's integer arithmetic wraps.
+					current = current + min_delta
+					current = current + i64(delta)
+					out << current
+				}
+			}
+		}
+	}
+	return out
+}
+
+// decode_delta_length_byte_array decodes DELTA_LENGTH_BYTE_ARRAY: the lengths
+// are a DELTA_BINARY_PACKED stream followed by the concatenated bytes.
+fn decode_delta_length_byte_array(raw []u8, count int) ![]string {
+	mut r := PqByteReader{
+		data: raw
+	}
+	lens := decode_delta_binary_packed(mut r, count)!
+	mut out := []string{cap: count}
+	for l in lens {
+		ln := int(l)
+		// Compare against the remaining length so `r.pos + ln` cannot
+		// overflow for a crafted i64 length.
+		if ln < 0 || ln > r.data.len - r.pos {
+			return error('io.from_parquet: DELTA_LENGTH_BYTE_ARRAY length ${ln} exceeds payload')
+		}
+		out << r.data[r.pos..r.pos + ln].bytestr()
+		r.pos += ln
+	}
+	return out
+}
+
+// decode_delta_byte_array decodes DELTA_BYTE_ARRAY: prefix lengths as
+// DELTA_BINARY_PACKED, then the suffixes as DELTA_LENGTH_BYTE_ARRAY.
+fn decode_delta_byte_array(raw []u8, count int) ![]string {
+	mut r := PqByteReader{
+		data: raw
+	}
+	prefix_lens := decode_delta_binary_packed(mut r, count)!
+	suffixes := decode_delta_length_byte_array(r.data[r.pos..], count)!
+	mut out := []string{cap: count}
+	mut prev := ''
+	for i in 0 .. count {
+		pl := int(prefix_lens[i])
+		if pl < 0 || pl > prev.len {
+			return error('io.from_parquet: DELTA_BYTE_ARRAY prefix length ${pl} exceeds previous value')
+		}
+		val := prev[..pl] + suffixes[i]
+		out << val
+		prev = val
+	}
+	return out
 }
 
 fn encode_column_plain_non_null(col series.Series) []u8 {
@@ -904,6 +1250,7 @@ fn read_pq_schema_elem(mut r ThriftCompactReader) !PqSchemaElem {
 	mut name := ''
 	mut has_type := false
 	mut pq_type := i32(0)
+	mut type_length := i32(0)
 	mut has_rep := false
 	mut rep_type := pq_rep_required
 	mut num_children := i32(0)
@@ -917,6 +1264,9 @@ fn read_pq_schema_elem(mut r ThriftCompactReader) !PqSchemaElem {
 			1 {
 				pq_type = r.read_zigzag_i32()!
 				has_type = true
+			}
+			2 {
+				type_length = r.read_zigzag_i32()!
 			}
 			3 {
 				rep_type = r.read_zigzag_i32()!
@@ -941,6 +1291,7 @@ fn read_pq_schema_elem(mut r ThriftCompactReader) !PqSchemaElem {
 		name:           name
 		has_type:       has_type
 		pq_type:        pq_type
+		type_length:    type_length
 		has_rep:        has_rep
 		rep_type:       rep_type
 		num_children:   num_children
@@ -1180,35 +1531,75 @@ fn read_pq_page_header(data []u8, start_pos int) !(PqPageHeader, int) {
 	return hdr, r.pos
 }
 
+// PqDictionary holds the typed values decoded from a DICTIONARY_PAGE and the
+// offset just past it.
+struct PqDictionary {
+mut:
+	next_offset int
+	f64_vals    []f64
+	i64_vals    []i64
+	str_vals    []string
+}
+
+// decode_pq_dictionary_page decodes the dictionary page at `doff`. A page with
+// zero entries is legal (an all-null column) and yields empty value arrays.
+fn decode_pq_dictionary_page(data []u8, footer_start int, doff int, ls PqSchemaElem, dtype series.DType, meta PqColumnMeta) !PqDictionary {
+	if doff < 4 || doff >= footer_start {
+		return error('io.from_parquet: dictionary_page_offset ${doff} out of bounds')
+	}
+	dhdr, dpayload_start := read_pq_page_header(data, doff)!
+	if dhdr.page_type != pq_page_dictionary {
+		return error('io.from_parquet: expected DICTIONARY_PAGE at offset ${doff}')
+	}
+	dlen := int(dhdr.compressed_page_size)
+	if dlen < 0 || dpayload_start + dlen > footer_start {
+		return error('io.from_parquet: compressed dictionary page exceeds bounds')
+	}
+	mut dict := PqDictionary{
+		next_offset: dpayload_start + dlen
+	}
+	dcnt := int(dhdr.num_values)
+	if dcnt > 0 {
+		dict_raw := decompress_pq_page(data[dpayload_start..dpayload_start + dlen], int(dhdr.uncompressed_page_size),
+			meta.codec)!
+		match dtype {
+			.f64 { dict.f64_vals = decode_plain_f64_phys(dict_raw, dcnt, ls.pq_type)! }
+			.i64 { dict.i64_vals = decode_plain_i64_phys(dict_raw, dcnt, ls.pq_type)! }
+			.string {
+				dict.str_vals = decode_plain_string_phys(dict_raw, dcnt, ls.pq_type, ls.type_length)!
+			}
+			.bool { return error('io.from_parquet: dictionary page not supported for bool') }
+		}
+	}
+	return dict
+}
+
 fn decode_pq_column_chunk(data []u8, footer_start int, ls PqSchemaElem, dtype series.DType, meta PqColumnMeta) !series.Series {
 	is_optional := ls.rep_type == pq_rep_optional
 	mut dict_f64 := []f64{}
 	mut dict_i64 := []i64{}
 	mut dict_str := []string{}
+	mut dictionary_loaded := false
+	mut poff := int(meta.data_page_offset)
 
-	if meta.has_dict_offset {
-		doff := int(meta.dictionary_page_offset)
-		if doff < 4 || doff >= footer_start {
-			return error('io.from_parquet: dictionary_page_offset ${doff} out of bounds')
-		}
-		dhdr, dpayload_start := read_pq_page_header(data, doff)!
-		if dhdr.page_type != pq_page_dictionary {
-			return error('io.from_parquet: expected DICTIONARY_PAGE at offset ${doff}')
-		}
-		dlen := int(dhdr.compressed_page_size)
-		if dlen < 0 || dpayload_start + dlen > footer_start {
-			return error('io.from_parquet: compressed dictionary page exceeds bounds')
-		}
-		dcnt := int(dhdr.num_values)
-		if dcnt > 0 {
-			dict_raw := decompress_pq_page(data[dpayload_start..dpayload_start + dlen], int(dhdr.uncompressed_page_size),
-				meta.codec)!
-			match dtype {
-				.f64 { dict_f64 = decode_plain_f64_phys(dict_raw, dcnt, ls.pq_type)! }
-				.i64 { dict_i64 = decode_plain_i64_phys(dict_raw, dcnt, ls.pq_type)! }
-				.string { dict_str = decode_plain_strings(dict_raw, dcnt)! }
-				.bool { return error('io.from_parquet: dictionary page not supported for bool') }
-			}
+	if meta.has_dict_offset && meta.dictionary_page_offset > 0 {
+		d := decode_pq_dictionary_page(data, footer_start, int(meta.dictionary_page_offset),
+			ls, dtype, meta)!
+		dict_f64 = d.f64_vals
+		dict_i64 = d.i64_vals
+		dict_str = d.str_vals
+		dictionary_loaded = true
+	} else if poff >= 4 && poff < footer_start {
+		// Some writers place the dictionary page at data_page_offset without
+		// recording dictionary_page_offset (or record zero).
+		hdr, _ := read_pq_page_header(data, poff)!
+		if hdr.page_type == pq_page_dictionary {
+			d := decode_pq_dictionary_page(data, footer_start, poff, ls, dtype, meta)!
+			dict_f64 = d.f64_vals
+			dict_i64 = d.i64_vals
+			dict_str = d.str_vals
+			dictionary_loaded = true
+			poff = d.next_offset
 		}
 	}
 
@@ -1218,10 +1609,9 @@ fn decode_pq_column_chunk(data []u8, footer_start int, ls PqSchemaElem, dtype se
 	total := int(meta.num_values)
 	mut parts := []series.Series{}
 	mut consumed := 0
-	mut poff := int(meta.data_page_offset)
 	for consumed < total {
 		page, next := decode_pq_data_page(data, footer_start, poff, ls, dtype, meta,
-			is_optional, dict_f64, dict_i64, dict_str)!
+			is_optional, total - consumed, dictionary_loaded, dict_f64, dict_i64, dict_str)!
 		// Empty data pages are legal (parquet-testing
 		// empty_data_pages_v1.parquet starts with them); progress is
 		// guaranteed by the offset advancing past each page header.
@@ -1303,7 +1693,7 @@ fn concat_pq_series(parts []series.Series, name string, dtype series.DType) !ser
 
 // decode_pq_data_page decodes the single data page at `poff` and returns its
 // values plus the offset just past the page payload.
-fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, dtype series.DType, meta PqColumnMeta, is_optional bool, dict_f64 []f64, dict_i64 []i64, dict_str []string) !(series.Series, int) {
+fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, dtype series.DType, meta PqColumnMeta, is_optional bool, remaining int, has_dictionary bool, dict_f64 []f64, dict_i64 []i64, dict_str []string) !(series.Series, int) {
 	if poff < 4 || poff >= footer_start {
 		return error('io.from_parquet: data_page_offset ${poff} out of bounds')
 	}
@@ -1315,7 +1705,12 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 	if plen < 0 || payload_start + plen > footer_start {
 		return error('io.from_parquet: compressed data page exceeds bounds')
 	}
-	mut n := 0
+	n := int(phdr.num_values)
+	// A page cannot hold more values than the chunk still declares, and a
+	// negative count would panic on the arrays sized from it below.
+	if n < 0 || n > remaining {
+		return error('io.from_parquet: page declares ${n} values, chunk has ${remaining} remaining')
+	}
 	mut valid := []bool{}
 	mut non_null_count := 0
 	mut val_bytes := []u8{}
@@ -1324,7 +1719,6 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 	// and the level sections carry no length prefix: their sizes come from
 	// the page header.
 	if phdr.is_v2 {
-		n = int(phdr.num_values)
 		rep_len := int(phdr.rep_levels_byte_len)
 		def_len := int(phdr.def_levels_byte_len)
 		if rep_len < 0 || def_len < 0 || rep_len + def_len > plen {
@@ -1371,7 +1765,6 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 	} else {
 		page_raw := decompress_pq_page(data[payload_start..payload_start + plen], int(phdr.uncompressed_page_size),
 			meta.codec)!
-		n = int(phdr.num_values)
 		valid = []bool{len: n, init: true}
 		non_null_count = n
 		mut cursor := 0
@@ -1403,11 +1796,16 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 	// (DELTA_*, BYTE_STREAM_SPLIT, ...) must fail loudly instead of being
 	// mis-decoded as PLAIN bytes.
 	if phdr.encoding != pq_enc_plain && phdr.encoding != pq_enc_rle_dictionary
-		&& phdr.encoding != 2 && !(phdr.encoding == pq_enc_rle && dtype == .bool) {
+		&& phdr.encoding != 2 && !(phdr.encoding == pq_enc_rle && dtype == .bool)
+		&& !(phdr.encoding == pq_enc_delta_binary_packed && dtype == .i64)
+		&& !((phdr.encoding == pq_enc_delta_length_byte_array
+			|| phdr.encoding == pq_enc_delta_byte_array) && dtype == .string)
+		&& !(phdr.encoding == pq_enc_byte_stream_split && (dtype == .i64 || dtype == .f64
+			|| (dtype == .string && ls.pq_type == pq_type_fixed_len_byte_array))) {
 		return error('io.from_parquet: unsupported Parquet value encoding id=${phdr.encoding}')
 	}
 	use_dict := phdr.encoding == pq_enc_rle_dictionary || phdr.encoding == 2
-	if use_dict && !meta.has_dict_offset {
+	if use_dict && !has_dictionary {
 		return error('io.from_parquet: RLE_DICTIONARY page missing dictionary_page_offset')
 	}
 
@@ -1423,7 +1821,18 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 	match dtype {
 		.f64 {
 			mut out := []f64{len: n}
-			if use_dict {
+			if phdr.encoding == pq_enc_byte_stream_split {
+				nbytes := if ls.pq_type == pq_type_float { 4 } else { 8 }
+				dense_bytes := decode_byte_stream_split(val_bytes, non_null_count, nbytes)!
+				dense := decode_plain_f64_phys(dense_bytes, non_null_count, ls.pq_type)!
+				mut k := 0
+				for i in 0 .. n {
+					if valid[i] {
+						out[i] = dense[k]
+						k++
+					}
+				}
+			} else if use_dict {
 				mut k := 0
 				for i in 0 .. n {
 					if valid[i] {
@@ -1450,7 +1859,35 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 		}
 		.i64 {
 			mut out := []i64{len: n}
-			if use_dict {
+			if phdr.encoding == pq_enc_byte_stream_split {
+				nbytes := if ls.pq_type == pq_type_int32 { 4 } else { 8 }
+				dense_bytes := decode_byte_stream_split(val_bytes, non_null_count, nbytes)!
+				dense := decode_plain_i64_phys(dense_bytes, non_null_count, ls.pq_type)!
+				mut k := 0
+				for i in 0 .. n {
+					if valid[i] {
+						out[i] = dense[k]
+						k++
+					}
+				}
+			} else if phdr.encoding == pq_enc_delta_binary_packed {
+				mut r := PqByteReader{
+					data: val_bytes
+				}
+				dense := decode_delta_binary_packed(mut r, non_null_count)!
+				mut k := 0
+				for i in 0 .. n {
+					if valid[i] {
+						// INT32 deltas wrap at the physical type's width.
+						out[i] = if ls.pq_type == pq_type_int32 {
+							i64(i32(dense[k]))
+						} else {
+							dense[k]
+						}
+						k++
+					}
+				}
+			} else if use_dict {
 				mut k := 0
 				for i in 0 .. n {
 					if valid[i] {
@@ -1477,7 +1914,32 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 		}
 		.string {
 			mut out := []string{len: n}
-			if use_dict {
+			if phdr.encoding == pq_enc_byte_stream_split {
+				dense_bytes := decode_byte_stream_split(val_bytes, non_null_count, ls.type_length)!
+				dense := decode_plain_string_phys(dense_bytes, non_null_count, ls.pq_type,
+					ls.type_length)!
+				mut k := 0
+				for i in 0 .. n {
+					if valid[i] {
+						out[i] = dense[k]
+						k++
+					}
+				}
+			} else if phdr.encoding == pq_enc_delta_length_byte_array
+				|| phdr.encoding == pq_enc_delta_byte_array {
+				dense := if phdr.encoding == pq_enc_delta_length_byte_array {
+					decode_delta_length_byte_array(val_bytes, non_null_count)!
+				} else {
+					decode_delta_byte_array(val_bytes, non_null_count)!
+				}
+				mut k := 0
+				for i in 0 .. n {
+					if valid[i] {
+						out[i] = dense[k]
+						k++
+					}
+				}
+			} else if use_dict {
 				mut k := 0
 				for i in 0 .. n {
 					if valid[i] {
@@ -1490,7 +1952,7 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 					}
 				}
 			} else {
-				dense := decode_plain_strings(val_bytes, non_null_count)!
+				dense := decode_plain_string_phys(val_bytes, non_null_count, ls.pq_type, ls.type_length)!
 				mut k := 0
 				for i in 0 .. n {
 					if valid[i] {
@@ -1532,6 +1994,21 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 	}
 }
 
+// decode_byte_stream_split de-interleaves the `nbytes` byte streams of the
+// BYTE_STREAM_SPLIT encoding back into `count` little-endian values.
+fn decode_byte_stream_split(raw []u8, count int, nbytes int) ![]u8 {
+	if count < 0 || nbytes <= 0 || raw.len < count * nbytes {
+		return error('io.from_parquet: truncated BYTE_STREAM_SPLIT payload (${raw.len} < ${count * nbytes})')
+	}
+	mut out := []u8{len: count * nbytes}
+	for b in 0 .. nbytes {
+		for i in 0 .. count {
+			out[i * nbytes + b] = raw[b * count + i]
+		}
+	}
+	return out
+}
+
 // decode_rle_booleans decodes an RLE-encoded BOOLEAN values section. Unlike
 // levels, the values section is prefixed with its 4-byte encoded length.
 fn decode_rle_booleans(raw []u8, count int) ![]bool {
@@ -1562,6 +2039,23 @@ fn decode_plain_i64_phys(raw []u8, count int, pq_type i32) ![]i64 {
 		mut out := []i64{len: count}
 		for i in 0 .. count {
 			out[i] = i64(i32(binary.little_endian_u32_at(raw, i * 4)))
+		}
+		return out
+	}
+	if pq_type == pq_type_int96 {
+		// INT96 is the deprecated timestamp representation: 8 bytes of
+		// nanoseconds within the Julian day followed by the 4-byte Julian day.
+		// Convert to i64 nanoseconds since the Unix epoch (JD 2440588).
+		if raw.len < count * 12 {
+			return error('io.from_parquet: truncated PLAIN INT96 payload (${raw.len} < ${count * 12})')
+		}
+		mut out := []i64{len: count}
+		for i in 0 .. count {
+			nanos := binary.little_endian_u64_at(raw, i * 12)
+			// The Julian day is unsigned in Arrow's conversion; valid days fit
+			// in 31 bits, the wider read only matters for corrupt values.
+			day := i64(binary.little_endian_u32_at(raw, i * 12 + 8))
+			out[i] = (day - 2440588) * 86_400_000_000_000 + i64(nanos)
 		}
 		return out
 	}
@@ -1623,4 +2117,23 @@ fn decode_plain_strings(raw []u8, count int) ![]string {
 		pos += slen
 	}
 	return out
+}
+
+// decode_plain_string_phys decodes PLAIN BYTE_ARRAY values, or
+// FIXED_LEN_BYTE_ARRAY values as fixed `type_length` raw byte strings.
+fn decode_plain_string_phys(raw []u8, count int, pq_type i32, type_length int) ![]string {
+	if pq_type == pq_type_fixed_len_byte_array {
+		if type_length <= 0 {
+			return error('io.from_parquet: invalid FIXED_LEN_BYTE_ARRAY type_length ${type_length}')
+		}
+		if raw.len < count * type_length {
+			return error('io.from_parquet: truncated PLAIN FIXED_LEN_BYTE_ARRAY payload (${raw.len} < ${count * type_length})')
+		}
+		mut out := []string{cap: count}
+		for i in 0 .. count {
+			out << raw[i * type_length..(i + 1) * type_length].bytestr()
+		}
+		return out
+	}
+	return decode_plain_strings(raw, count)
 }

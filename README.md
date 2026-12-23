@@ -29,7 +29,7 @@
 
 Typed columnar `Series` and `DataFrame`s, bounded CSV & JSONL I/O, Apache Arrow IPC Stream/File,
 Parquet subset (`UNCOMPRESSED` / `SNAPPY` / `GZIP` / `ZSTD` / `LZ4_RAW` + `PLAIN` /
-`RLE_DICTIONARY`), a lazy query
+`RLE_DICTIONARY` / `DELTA_*`), a lazy query
 optimizer (`explain()`), interoperability bridges (`vlib/x/dataframe`, `vsl.la.Matrix[f64]`,
 optional `-d vdl_vtl` `vtl.Tensor[f64]`), and vector similarity search (`vdl.vector`) for V
 `0.5.3+`.
@@ -53,7 +53,7 @@ v install https://github.com/vlang-science/vsl
 |---|---|
 | `vdl.series` | Contiguous `f64`, `i64`, `string`, `bool` columns with LSB-first Arrow/Parquet `ValidityBitmap`, `cast`, `take`, `slice`, `sort_indices`, and `vsl.la` / `vsl.stats` reductions (`sum`, `mean`, `min`, `max`, `summarize`). |
 | `vdl.frame` | Schema-validated `DataFrame` with `select`, `drop`, `with_column`, zero-alloc `RowView` `filter`, `sort`, `group_by` (`sum`, `mean`, `min`, `max`, `count`), and hash `inner`/`left` `join`. |
-| `vdl.io` | Bounded CSV (`vlib/encoding/csv`) & JSONL (`vlib/x/json2`) readers/writers, Apache Arrow IPC Stream & File (`ARROW1` + FlatBuffers), and documented Parquet subset (`PAR1` + Thrift Compact + `PLAIN`/`RLE_DICTIONARY` + `UNCOMPRESSED`/`SNAPPY`/`GZIP`/`ZSTD`/`LZ4_RAW`). (`vdl.io.codecs` retained as a compatibility alias.) |
+| `vdl.io` | Bounded CSV (`vlib/encoding/csv`) & JSONL (`vlib/x/json2`) readers/writers, Apache Arrow IPC Stream & File (`ARROW1` + FlatBuffers), and documented Parquet subset (`PAR1` + Thrift Compact + `PLAIN`/`RLE_DICTIONARY` + `UNCOMPRESSED`/`SNAPPY`/`GZIP`/`ZSTD`/`LZ4_RAW`/`LZ4`). (`vdl.io.codecs` retained as a compatibility alias.) |
 | `vdl.lazy` | `LazyFrame` query builder (`Scan -> Filter -> Project -> Aggregate -> Limit`) with predicate pushdown, top-down projection pruning, and `explain()`. |
 | `vdl.interop` | Bidirectional `vlib/x/dataframe` conversions, `vsl.la.Matrix[f64]` / `[]f64` bridges, and optional `-d vdl_vtl` `vtl.Tensor[f64]` bridge. |
 | `vdl.vector` | `VectorTable` cosine & L2 similarity search (`vsl.la` dot/norm) paired with typed DataFrame metadata filtering for RAG and scientific retrieval. |
@@ -88,11 +88,14 @@ fn main() {
 `vdl.io` implements a verified, bounds-checked subset of Apache Parquet
 (`docs/PARQUET_SUBSET.md`):
 - `PAR1` leading and trailing magic + Apache Thrift `TCompactProtocol` metadata
-- Flat `REQUIRED` and `OPTIONAL` columns (`BOOLEAN`, `INT32`, `INT64`, `FLOAT`,
-  `DOUBLE`, `BYTE_ARRAY`/`UTF8`)
-- Data Page V1 and V2, `PLAIN` / `RLE_DICTIONARY` values, and RLE-encoded booleans
+- Flat `REQUIRED` and `OPTIONAL` columns (`BOOLEAN`, `INT32`, `INT64`, `INT96`, `FLOAT`,
+  `DOUBLE`, `BYTE_ARRAY`/`UTF8`, `FIXED_LEN_BYTE_ARRAY`); INT96 timestamps become i64
+  nanoseconds since epoch
+- Data Page V1 and V2, `PLAIN` / `RLE_DICTIONARY` values, RLE-encoded booleans, and
+  `DELTA_BINARY_PACKED` / `DELTA_LENGTH_BYTE_ARRAY` / `DELTA_BYTE_ARRAY` /
+  `BYTE_STREAM_SPLIT`
 - `UNCOMPRESSED`, `SNAPPY` (`vlib/compress/snappy`), `GZIP` (`vlib/compress/gzip`),
-  `ZSTD` (`vlib/compress/zstd`), and `LZ4_RAW`
+  `ZSTD` (`vlib/compress/zstd`), `LZ4_RAW`, and legacy `LZ4` framings
 
 ## Examples & Benchmarks
 
