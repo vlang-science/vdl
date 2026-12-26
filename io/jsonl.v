@@ -1,9 +1,9 @@
 module io
 
+import json2
 import math
 import os
 import strings
-import x.json2
 import vdl.frame
 import vdl.series
 

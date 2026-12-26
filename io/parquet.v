@@ -4,6 +4,7 @@ import compress.gzip
 import compress.snappy
 import compress.zstd
 import encoding.binary
+import math
 import os
 import vdl.frame
 import vdl.series
@@ -332,53 +333,39 @@ fn compress_pq_page(raw []u8, codec ParquetCompression) ![]u8 {
 }
 
 // GzipCollector bounds gzip inflation to the page's declared size.
-struct GzipCollector {
-	limit int
-mut:
-	out     []u8
-	aborted bool
-}
+const max_pq_page_uncompressed_bytes = 64 * 1024 * 1024
 
-fn collect_gzip_chunk(chunk []u8, userdata voidptr) int {
-	mut collector := unsafe { &GzipCollector(userdata) }
-	if collector.out.len + chunk.len > collector.limit {
-		collector.aborted = true
-		return 0 // abort: the page would exceed its declared size
-	}
-	collector.out << chunk
-	return chunk.len
-}
-
-// gzip_decompress_bounded inflates a gzip stream but aborts as soon as the
-// output would exceed `limit`, so a small crafted member cannot allocate an
-// arbitrary amount before the declared page size is checked.
+// gzip_decompress_bounded inflates a gzip stream using `vlib/compress/gzip`'s
+// bounded decoder so a crafted payload cannot allocate past `limit`.
 fn gzip_decompress_bounded(compressed []u8, limit int) ![]u8 {
-	mut collector := GzipCollector{
-		limit: limit
+	if limit < 0 {
+		return error('io.from_parquet: negative GZIP output limit ${limit}')
 	}
-	gzip.decompress_with_callback(compressed, collect_gzip_chunk, &collector)!
-	if collector.aborted {
-		return error('io.from_parquet: GZIP output exceeds declared page size ${limit}')
+	return gzip.decompress_bounded(compressed, limit) or {
+		return error('io.from_parquet: GZIP bounded decompression failed (limit ${limit}): ${err.msg()}')
 	}
-	return collector.out
 }
 
 fn decompress_pq_page(compressed []u8, uncompressed_size int, codec i32) ![]u8 {
 	if uncompressed_size < 0 {
 		return error('io.from_parquet: negative uncompressed_page_size ${uncompressed_size}')
 	}
+	if uncompressed_size > max_pq_page_uncompressed_bytes {
+		return error('io.from_parquet: declared uncompressed_page_size ${uncompressed_size} exceeds safety cap ${max_pq_page_uncompressed_bytes}')
+	}
 	// Empty pages (legal, e.g. empty Data Page V2 payloads) have nothing for
 	// a codec to decode; feeding zero bytes to snappy/gzip would error.
 	if compressed.len == 0 && uncompressed_size == 0 {
 		return []u8{}
 	}
+	zstd_cap := u64(if uncompressed_size == 0 { 1 } else { uncompressed_size })
 	out := match codec {
 		pq_codec_uncompressed { compressed }
-		pq_codec_snappy { snappy.decompress(compressed)! }
+		pq_codec_snappy { snappy.decompress_bounded(compressed, u64(uncompressed_size))! }
 		pq_codec_gzip { gzip_decompress_bounded(compressed, uncompressed_size)! }
 		pq_codec_lz4 { lz4_decompress_compat(compressed, uncompressed_size)! }
 		pq_codec_lz4_raw { lz4_raw_decompress(compressed, uncompressed_size)! }
-		pq_codec_zstd { zstd.decompress(compressed)! }
+		pq_codec_zstd { zstd.decompress(compressed, max_output_size: zstd_cap)! }
 		else { return error('io.from_parquet: unsupported Parquet codec id=${codec}') }
 	}
 	if out.len != uncompressed_size {
@@ -953,7 +940,7 @@ fn encode_column_plain_non_null(col series.Series) []u8 {
 		.f64 {
 			for i in 0 .. n {
 				if col.is_valid(i) {
-					bits := *unsafe { &u64(&col.f64_data[i]) }
+					bits := math.f64_bits(col.f64_data[i])
 					append_i64_le(mut out, i64(bits))
 				}
 			}
@@ -1057,7 +1044,7 @@ fn encode_column_dictionary_page_and_indices(col series.Series) !([]u8, []u8, in
 					continue
 				}
 				v := col.f64_data[i]
-				bits := *unsafe { &u64(&v) }
+				bits := math.f64_bits(v)
 				if bits in seen {
 					indices << seen[bits]
 				} else {
@@ -1068,7 +1055,7 @@ fn encode_column_dictionary_page_and_indices(col series.Series) !([]u8, []u8, in
 				}
 			}
 			for u in uniq {
-				bits := *unsafe { &u64(&u) }
+				bits := math.f64_bits(u)
 				append_i64_le(mut dict_bytes, i64(bits))
 			}
 			return encode_dict_indices_payload(dict_bytes, indices, uniq.len)
@@ -2071,7 +2058,7 @@ fn decode_plain_f64_phys(raw []u8, count int, pq_type i32) ![]f64 {
 		mut out := []f64{len: count}
 		for i in 0 .. count {
 			bits := binary.little_endian_u32_at(raw, i * 4)
-			out[i] = f64(*unsafe { &f32(&bits) })
+			out[i] = f64(math.f32_from_bits(bits))
 		}
 		return out
 	}
@@ -2085,7 +2072,7 @@ fn decode_plain_f64(raw []u8, count int) ![]f64 {
 	mut out := []f64{len: count}
 	for i in 0 .. count {
 		bits := binary.little_endian_u64_at(raw, i * 8)
-		out[i] = *unsafe { &f64(&bits) }
+		out[i] = math.f64_from_bits(bits)
 	}
 	return out
 }
