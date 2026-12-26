@@ -1,7 +1,9 @@
 module io
 
 import encoding.csv
+import math.bits
 import os
+import simd
 import strconv
 import vdl.frame
 import vdl.series
@@ -135,23 +137,68 @@ pub fn from_csv(text string, cfg CsvReadConfig) !frame.DataFrame {
 	return frame.new(result_cols)
 }
 
+// find_byte_simd scans `text[start..limit]` for `target` 16 bytes at a time
+// using `simd.U8x16` + `Mask8x16.bitmask()`, returning the first matching index
+// or `limit` if absent.
+@[direct_array_access]
+fn find_byte_simd(text string, start int, limit int, target u8) int {
+	v_target := simd.splat_u8x16(target)
+	mut i := start
+	for ; i + 16 <= limit; i += 16 {
+		chunk := simd.from_array_u8x16([text[i], text[i + 1], text[i + 2], text[i + 3], text[i + 4],
+			text[i + 5], text[i + 6], text[i + 7], text[i + 8], text[i + 9], text[i + 10],
+			text[i + 11], text[i + 12], text[i + 13], text[i + 14], text[i + 15]]!)
+		bm := chunk.eq(v_target).bitmask()
+		if bm != 0 {
+			return i + bits.trailing_zeros_16(bm)
+		}
+	}
+	for ; i < limit; i++ {
+		if text[i] == target {
+			return i
+		}
+	}
+	return limit
+}
+
 // can_scan_csv_fast reports whether `text` can be tokenized by the plain line
 // scanner while still matching `vlib/encoding/csv`'s record semantics exactly:
 // a valid delimiter that is not the comment byte, no quoted fields, no comment
 // byte, and no carriage return outside a CRLF pair.
+@[direct_array_access]
 fn can_scan_csv_fast(text string, delimiter u8, comment u8) bool {
 	if delimiter == 0 || delimiter == `"` || delimiter == `\r` || delimiter == `\n`
 		|| delimiter == comment {
 		return false
 	}
-	if text.contains('"') || text.contains(comment.ascii_str()) {
-		return false
-	}
-	if text.contains('\r') {
-		for i in 0 .. text.len {
-			if text[i] == `\r` && (i + 1 >= text.len || text[i + 1] != `\n`) {
+	v_quote := simd.splat_u8x16(`"`)
+	v_comment := simd.splat_u8x16(comment)
+	v_cr := simd.splat_u8x16(`\r`)
+	mut i := 0
+	for ; i + 16 <= text.len; i += 16 {
+		chunk := simd.from_array_u8x16([text[i], text[i + 1], text[i + 2], text[i + 3], text[i + 4],
+			text[i + 5], text[i + 6], text[i + 7], text[i + 8], text[i + 9], text[i + 10],
+			text[i + 11], text[i + 12], text[i + 13], text[i + 14], text[i + 15]]!)
+		if chunk.eq(v_quote).or(chunk.eq(v_comment)).any() {
+			return false
+		}
+		mut cr_mask := chunk.eq(v_cr).bitmask()
+		for cr_mask != 0 {
+			tz := bits.trailing_zeros_16(cr_mask)
+			pos := i + tz
+			if pos + 1 >= text.len || text[pos + 1] != `\n` {
 				return false
 			}
+			cr_mask &= cr_mask - 1
+		}
+	}
+	for ; i < text.len; i++ {
+		b := text[i]
+		if b == `"` || b == comment {
+			return false
+		}
+		if b == `\r` && (i + 1 >= text.len || text[i + 1] != `\n`) {
+			return false
 		}
 	}
 	return true
@@ -180,10 +227,7 @@ fn (mut s FastCsvScanner) next_into(mut rec []string) bool {
 	rec.clear()
 	for s.pos < s.text.len {
 		start := s.pos
-		mut end := s.pos
-		for end < s.text.len && s.text[end] != `\n` {
-			end++
-		}
+		end := find_byte_simd(s.text, start, s.text.len, `\n`)
 		s.pos = if end < s.text.len { end + 1 } else { end }
 		line_end := if end > start && s.text[end - 1] == `\r` { end - 1 } else { end }
 		if line_end == start {
@@ -191,13 +235,14 @@ fn (mut s FastCsvScanner) next_into(mut rec []string) bool {
 			continue
 		}
 		mut field_start := start
-		for i in start .. line_end {
-			if s.text[i] == s.delimiter {
-				rec << s.text[field_start..i]
-				field_start = i + 1
+		for field_start <= line_end {
+			sep := find_byte_simd(s.text, field_start, line_end, s.delimiter)
+			rec << s.text[field_start..sep]
+			if sep == line_end {
+				break
 			}
+			field_start = sep + 1
 		}
-		rec << s.text[field_start..line_end]
 		return true
 	}
 	return false
@@ -349,6 +394,7 @@ const f64_pow10 = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
 // succeeds the result is correctly rounded: the mantissa and the power of ten
 // are exact in f64, so the single IEEE division rounds the exact decimal value
 // once.
+@[direct_array_access; noalloc]
 fn parse_f64_fast(s string) ?f64 {
 	mut i := 0
 	neg := s.len > 0 && s[0] == `-`
@@ -392,6 +438,7 @@ fn parse_f64_fast(s string) ?f64 {
 
 // parse_i64_fast parses a base-10 signed integer with at most 18 digits
 // (which cannot overflow i64). Longer inputs fall back to strconv.
+@[direct_array_access; noalloc]
 fn parse_i64_fast(s string) ?i64 {
 	if s.len == 0 {
 		return none
@@ -461,6 +508,7 @@ fn trim_cell(s string) string {
 
 // has_float_marker reports whether `s` contains a character that only a
 // floating-point literal can carry, in a single scan instead of three.
+@[direct_array_access; noalloc]
 fn has_float_marker(s string) bool {
 	for ch in s {
 		if ch == `.` || ch == `e` || ch == `E` {
@@ -482,6 +530,7 @@ fn is_null_token(cell string, tokens []string) bool {
 	return false
 }
 
+@[direct_array_access; noalloc]
 fn parse_bool_strict(s string) ?bool {
 	// Case-insensitive exact match without allocating a lowered copy.
 	if s.len == 4 && (s[0] == `t` || s[0] == `T`) && (s[1] == `r` || s[1] == `R`)

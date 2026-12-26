@@ -1,9 +1,12 @@
 module series
 
+import intern
 import math
+import simd
 import strconv
 import vsl.la
 import vsl.stats
+import x.sketches
 
 // DType identifies the physical columnar storage type of a Series.
 pub enum DType {
@@ -913,7 +916,233 @@ pub fn (s Series) sort_indices(asc bool) []int {
 	return idx
 }
 
-@[inline]
+// ApproxTopKItem holds an approximate frequent item key and its SpaceSaving
+// estimated frequency count.
+pub struct ApproxTopKItem {
+pub:
+	key   string
+	count u64
+}
+
+@[direct_array_access]
+fn simd_sum_f64_dense(data []f64) f64 {
+	mut acc := simd.splat_f64x4(0.0)
+	mut i := 0
+	for ; i + 4 <= data.len; i += 4 {
+		v := simd.load_f64x4_at(data, i)
+		acc = acc + v
+	}
+	mut total := acc.sum()
+	for ; i < data.len; i++ {
+		total += data[i]
+	}
+	return total
+}
+
+@[direct_array_access]
+fn simd_cmp_gt_f64(data []f64, threshold f64, mut mask []bool) {
+	vt := simd.splat_f64x4(threshold)
+	mut i := 0
+	for ; i + 4 <= data.len; i += 4 {
+		m := simd.load_f64x4_at(data, i).gt(vt).to_array()
+		mask[i] = m[0]
+		mask[i + 1] = m[1]
+		mask[i + 2] = m[2]
+		mask[i + 3] = m[3]
+	}
+	for ; i < data.len; i++ {
+		mask[i] = data[i] > threshold
+	}
+}
+
+@[direct_array_access]
+fn simd_cmp_ge_f64(data []f64, threshold f64, mut mask []bool) {
+	vt := simd.splat_f64x4(threshold)
+	mut i := 0
+	for ; i + 4 <= data.len; i += 4 {
+		m := simd.load_f64x4_at(data, i).ge(vt).to_array()
+		mask[i] = m[0]
+		mask[i + 1] = m[1]
+		mask[i + 2] = m[2]
+		mask[i + 3] = m[3]
+	}
+	for ; i < data.len; i++ {
+		mask[i] = data[i] >= threshold
+	}
+}
+
+@[direct_array_access]
+fn simd_cmp_lt_f64(data []f64, threshold f64, mut mask []bool) {
+	vt := simd.splat_f64x4(threshold)
+	mut i := 0
+	for ; i + 4 <= data.len; i += 4 {
+		m := simd.load_f64x4_at(data, i).lt(vt).to_array()
+		mask[i] = m[0]
+		mask[i + 1] = m[1]
+		mask[i + 2] = m[2]
+		mask[i + 3] = m[3]
+	}
+	for ; i < data.len; i++ {
+		mask[i] = data[i] < threshold
+	}
+}
+
+@[direct_array_access]
+fn simd_cmp_le_f64(data []f64, threshold f64, mut mask []bool) {
+	vt := simd.splat_f64x4(threshold)
+	mut i := 0
+	for ; i + 4 <= data.len; i += 4 {
+		m := simd.load_f64x4_at(data, i).le(vt).to_array()
+		mask[i] = m[0]
+		mask[i + 1] = m[1]
+		mask[i + 2] = m[2]
+		mask[i + 3] = m[3]
+	}
+	for ; i < data.len; i++ {
+		mask[i] = data[i] <= threshold
+	}
+}
+
+// simd_sum_f64 computes a fast SIMD (`simd.F64x4`) sum of valid numeric values.
+// For compensated summation of ill-conditioned inputs, use `sum()`.
+pub fn (s Series) simd_sum_f64() !f64 {
+	if s.dtype == .string {
+		return error('series `${s.name}`: string column is not numeric')
+	}
+	if !s.has_nulls() && s.dtype == .f64 {
+		if s.len == 0 {
+			return error('series `${s.name}`: cannot compute sum on zero valid numeric elements')
+		}
+		return simd_sum_f64_dense(s.f64_data)
+	}
+	vals := s.non_null_f64s()!
+	if vals.len == 0 {
+		return error('series `${s.name}`: cannot compute sum on zero valid numeric elements')
+	}
+	return simd_sum_f64_dense(vals)
+}
+
+fn (s Series) apply_null_mask(mut mask []bool) {
+	if !s.has_nulls() {
+		return
+	}
+	for i in 0 .. s.len {
+		if s.validity.is_null(i) {
+			mask[i] = false
+		}
+	}
+}
+
+// filter_gt_f64 returns a boolean mask where valid `f64` entries are strictly
+// greater than `threshold`, using vectorized `simd.F64x4` comparisons.
+pub fn (s Series) filter_gt_f64(threshold f64) ![]bool {
+	if s.dtype != .f64 {
+		return error('series `${s.name}`: filter_gt_f64 requires f64 dtype, got ${s.dtype}')
+	}
+	mut mask := []bool{len: s.len}
+	simd_cmp_gt_f64(s.f64_data, threshold, mut mask)
+	s.apply_null_mask(mut mask)
+	return mask
+}
+
+// filter_ge_f64 returns a boolean mask where valid `f64` entries are greater
+// than or equal to `threshold`, using vectorized `simd.F64x4` comparisons.
+pub fn (s Series) filter_ge_f64(threshold f64) ![]bool {
+	if s.dtype != .f64 {
+		return error('series `${s.name}`: filter_ge_f64 requires f64 dtype, got ${s.dtype}')
+	}
+	mut mask := []bool{len: s.len}
+	simd_cmp_ge_f64(s.f64_data, threshold, mut mask)
+	s.apply_null_mask(mut mask)
+	return mask
+}
+
+// filter_lt_f64 returns a boolean mask where valid `f64` entries are strictly
+// less than `threshold`, using vectorized `simd.F64x4` comparisons.
+pub fn (s Series) filter_lt_f64(threshold f64) ![]bool {
+	if s.dtype != .f64 {
+		return error('series `${s.name}`: filter_lt_f64 requires f64 dtype, got ${s.dtype}')
+	}
+	mut mask := []bool{len: s.len}
+	simd_cmp_lt_f64(s.f64_data, threshold, mut mask)
+	s.apply_null_mask(mut mask)
+	return mask
+}
+
+// filter_le_f64 returns a boolean mask where valid `f64` entries are less than
+// or equal to `threshold`, using vectorized `simd.F64x4` comparisons.
+pub fn (s Series) filter_le_f64(threshold f64) ![]bool {
+	if s.dtype != .f64 {
+		return error('series `${s.name}`: filter_le_f64 requires f64 dtype, got ${s.dtype}')
+	}
+	mut mask := []bool{len: s.len}
+	simd_cmp_le_f64(s.f64_data, threshold, mut mask)
+	s.apply_null_mask(mut mask)
+	return mask
+}
+
+// intern_strings returns a new string Series whose non-null entries are
+// deduplicated through `vlib/intern.Pool` so repeated categorical strings share
+// canonical backing storage and compare in O(1) via `intern.eq`.
+pub fn (s Series) intern_strings() !Series {
+	if s.dtype != .string {
+		return error('series `${s.name}`: intern_strings requires string dtype, got ${s.dtype}')
+	}
+	mut pool := intern.new_pool()
+	mut out := []string{len: s.len}
+	for i in 0 .. s.len {
+		if s.validity.is_null(i) {
+			continue
+		}
+		out[i] = pool.intern(s.str_data[i])
+	}
+	return Series{
+		name:     s.name
+		dtype:    .string
+		len:      s.len
+		validity: s.validity.clone()
+		str_data: out
+	}
+}
+
+// approx_nunique estimates the number of distinct non-null values in the Series
+// in bounded memory using `vlib/x/sketches.HyperLogLog` with 2^`precision`
+// registers (`precision` must be in 4..20).
+pub fn (s Series) approx_nunique(precision int) !f64 {
+	mut hll := sketches.new_hyperloglog(precision, u64(0x9e3779b97f4a7c15))!
+	for i in 0 .. s.len {
+		if s.validity.is_null(i) {
+			continue
+		}
+		key := s.get_as_string(i, '')!
+		hll.add(key)
+	}
+	return hll.count()
+}
+
+// approx_top_k returns up to `k` most frequent non-null values using a bounded
+// `vlib/x/sketches.SpaceSaving` heavy-hitter sketch of `capacity` counters.
+pub fn (s Series) approx_top_k(k int, capacity int) ![]ApproxTopKItem {
+	mut ss := sketches.new_space_saving(capacity)!
+	for i in 0 .. s.len {
+		if s.validity.is_null(i) {
+			continue
+		}
+		key := s.get_as_string(i, '')!
+		ss.add(key, 1)
+	}
+	top := ss.top(k)
+	mut out := []ApproxTopKItem{cap: top.len}
+	for item in top {
+		out << ApproxTopKItem{
+			key:   item.key
+			count: item.count
+		}
+	}
+	return out
+}
+
+@[inline; noalloc]
 fn compare_int(a int, b int) int {
 	if a < b {
 		return -1

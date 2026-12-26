@@ -1,6 +1,7 @@
 module io
 
 import encoding.binary
+import math
 import os
 import vdl.frame
 import vdl.series
@@ -417,7 +418,7 @@ fn encode_arrow_record_batch_body(df frame.DataFrame) !([]u8, []ArrowFieldNode, 
 				data_off := i64(body.len)
 				mut raw := []u8{len: nrows * 8}
 				for r in 0 .. nrows {
-					bits := *unsafe { &u64(&col.f64_data[r]) }
+					bits := math.f64_bits(col.f64_data[r])
 					binary.little_endian_put_u64_at(mut raw, bits, r * 8)
 				}
 				body << raw
@@ -783,7 +784,7 @@ fn decode_arrow_record_batch(schema frame.Schema, meta_bytes []u8, rb_pos int, b
 				mut vals := []f64{len: nrows}
 				for i in 0 .. nrows {
 					bits := binary.little_endian_u64_at(raw, i * 8)
-					vals[i] = *unsafe { &f64(&bits) }
+					vals[i] = math.f64_from_bits(bits)
 				}
 				cols << series.new_from_parts(field.name, .f64, validity, vals, []i64{},
 					[]string{}, []bool{})!

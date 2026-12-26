@@ -45,7 +45,7 @@ jobs:
       - name: Setup V
         uses: vlang/setup-v@39e85ebb450a46c4411a8c23f3fd241e354bdc62
         with:
-          version: 3937500f7bc4abea4366b3b7608c4ecf332444cb
+          version: d339825c9603448b2cbff630078ffc2b746d5269
 
       - name: Audit public documentation
         run: v run vdl/tools/audit_public_docs.vsh --root vdl --summary
