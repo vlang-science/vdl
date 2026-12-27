@@ -192,6 +192,33 @@ pub fn new(columns []series.Series) !DataFrame {
 	}
 }
 
+// new_owned constructs a DataFrame from a non-empty slice of equal-length
+// Series, taking ownership of `columns` without cloning each Series.
+pub fn new_owned(columns []series.Series) !DataFrame {
+	if columns.len == 0 {
+		return error('frame.new_owned: at least one column is required')
+	}
+	mut index := map[string]int{}
+	expected_len := columns[0].len()
+	for i, col in columns {
+		if col.name.trim_space().len == 0 {
+			return error('frame.new_owned: column at index ${i} has an empty name')
+		}
+		if col.name in index {
+			return error('frame.new_owned: duplicate column `${col.name}`')
+		}
+		if col.len() != expected_len {
+			return error('frame.new_owned: column `${col.name}` has ${col.len()} rows, expected ${expected_len}')
+		}
+		index[col.name] = i
+	}
+	return DataFrame{
+		col_index: index
+		nrows:     expected_len
+		columns:   columns
+	}
+}
+
 // empty creates a zero-row DataFrame matching `schema`.
 pub fn empty(schema Schema) !DataFrame {
 	if schema.fields.len == 0 {
@@ -255,6 +282,14 @@ pub fn (df DataFrame) column_names() []string {
 @[inline]
 pub fn (df DataFrame) has_column(name string) bool {
 	return name in df.col_index
+}
+
+// column_index returns the positional index of `name` without cloning the column.
+@[inline]
+pub fn (df DataFrame) column_index(name string) !int {
+	return df.col_index[name] or {
+		return error('frame.DataFrame.column_index: unknown column `${name}`')
+	}
 }
 
 // column returns a copy of the named Series, or an error if missing.
@@ -571,8 +606,240 @@ fn encode_group_key(key_cols []series.Series, row int) string {
 	return sb.str()
 }
 
-// group_by groups rows by `keys` and computes `aggs` (`sum`, `mean`, `min`, `max`, `count`).
+struct StrGroupTable {
+mut:
+	keys     []string
+	hashes   []u64
+	gids     []int
+	mask     u64
+	count    int
+	null_gid int = -1
+}
+
+fn new_str_group_table(initial_cap int) StrGroupTable {
+	mut cap := 64
+	for cap < initial_cap {
+		cap *= 2
+	}
+	return StrGroupTable{
+		keys:   []string{len: cap}
+		hashes: []u64{len: cap}
+		gids:   []int{len: cap, init: -1}
+		mask:   u64(cap - 1)
+	}
+}
+
+@[direct_array_access; inline]
+fn hash_str_fnv1a(s string) u64 {
+	mut h := u64(0xcbf29ce484222325)
+	for i in 0 .. s.len {
+		h ^= u64(s[i])
+		h *= u64(0x100000001b3)
+	}
+	return h
+}
+
+@[direct_array_access]
+fn (mut t StrGroupTable) rehash() {
+	new_cap := t.gids.len * 2
+	new_mask := u64(new_cap - 1)
+	mut new_keys := []string{len: new_cap}
+	mut new_hashes := []u64{len: new_cap}
+	mut new_gids := []int{len: new_cap, init: -1}
+	for i in 0 .. t.gids.len {
+		gid := t.gids[i]
+		if gid < 0 {
+			continue
+		}
+		h := t.hashes[i]
+		mut slot := int(h & new_mask)
+		for new_gids[slot] >= 0 {
+			slot = int((u64(slot) + 1) & new_mask)
+		}
+		new_keys[slot] = t.keys[i]
+		new_hashes[slot] = h
+		new_gids[slot] = gid
+	}
+	t.keys = new_keys
+	t.hashes = new_hashes
+	t.gids = new_gids
+	t.mask = new_mask
+}
+
+@[direct_array_access; inline]
+fn (mut t StrGroupTable) get_or_insert(key string, next_gid int) (int, bool) {
+	h := hash_str_fnv1a(key)
+	mut slot := int(h & t.mask)
+	for {
+		gid := t.gids[slot]
+		if gid < 0 {
+			t.keys[slot] = key
+			t.hashes[slot] = h
+			t.gids[slot] = next_gid
+			t.count++
+			if t.count * 2 >= t.gids.len {
+				t.rehash()
+			}
+			return next_gid, true
+		}
+		if t.hashes[slot] == h && t.keys[slot].len == key.len
+			&& (t.keys[slot].str == key.str || t.keys[slot] == key) {
+			return gid, false
+		}
+		slot = int((u64(slot) + 1) & t.mask)
+	}
+	return next_gid, false
+}
+
+struct I64GroupTable {
+mut:
+	keys     []i64
+	gids     []int
+	mask     u64
+	count    int
+	null_gid int = -1
+}
+
+fn new_i64_group_table(initial_cap int) I64GroupTable {
+	mut cap := 64
+	for cap < initial_cap {
+		cap *= 2
+	}
+	return I64GroupTable{
+		keys: []i64{len: cap}
+		gids: []int{len: cap, init: -1}
+		mask: u64(cap - 1)
+	}
+}
+
+@[inline]
+fn hash_i64_mix(k i64) u64 {
+	mut h := u64(k)
+	h = (h ^ (h >> 30)) * u64(0xbf58476d1ce4e5b9)
+	h = (h ^ (h >> 27)) * u64(0x94d049bb133111eb)
+	return h ^ (h >> 31)
+}
+
+@[direct_array_access]
+fn (mut t I64GroupTable) rehash() {
+	new_cap := t.gids.len * 2
+	new_mask := u64(new_cap - 1)
+	mut new_keys := []i64{len: new_cap}
+	mut new_gids := []int{len: new_cap, init: -1}
+	for i in 0 .. t.gids.len {
+		gid := t.gids[i]
+		if gid < 0 {
+			continue
+		}
+		k := t.keys[i]
+		mut slot := int(hash_i64_mix(k) & new_mask)
+		for new_gids[slot] >= 0 {
+			slot = int((u64(slot) + 1) & new_mask)
+		}
+		new_keys[slot] = k
+		new_gids[slot] = gid
+	}
+	t.keys = new_keys
+	t.gids = new_gids
+	t.mask = new_mask
+}
+
+@[direct_array_access; inline]
+fn (mut t I64GroupTable) get_or_insert(key i64, next_gid int) (int, bool) {
+	mut slot := int(hash_i64_mix(key) & t.mask)
+	for {
+		gid := t.gids[slot]
+		if gid < 0 {
+			t.keys[slot] = key
+			t.gids[slot] = next_gid
+			t.count++
+			if t.count * 2 >= t.gids.len {
+				t.rehash()
+			}
+			return next_gid, true
+		}
+		if t.keys[slot] == key {
+			return gid, false
+		}
+		slot = int((u64(slot) + 1) & t.mask)
+	}
+	return next_gid, false
+}
+
+struct StreamAggState {
+	col      series.Series
+	need_sum bool
+	need_min bool
+	need_max bool
+mut:
+	counts []i64
+	sums   []f64
+	corrs  []f64
+	mins   []f64
+	maxs   []f64
+}
+
+fn (mut st StreamAggState) push_group() {
+	st.counts << 0
+	if st.need_sum {
+		st.sums << 0.0
+		st.corrs << 0.0
+	}
+	if st.need_min {
+		st.mins << math.inf(1)
+	}
+	if st.need_max {
+		st.maxs << math.inf(-1)
+	}
+}
+
+@[direct_array_access; inline]
+fn (mut st StreamAggState) update(gid int, row int) {
+	if st.col.is_null(row) {
+		return
+	}
+	st.counts[gid]++
+	if !st.need_sum && !st.need_min && !st.need_max {
+		return
+	}
+	v := match st.col.dtype {
+		.f64 { st.col.f64_data[row] }
+		.i64 { f64(st.col.i64_data[row]) }
+		.bool {
+			if st.col.bool_data[row] { 1.0 } else { 0.0 }
+		}
+		.string { 0.0 }
+	}
+	if st.need_sum {
+		s := st.sums[gid]
+		t := s + v
+		bp := t - s
+		st.corrs[gid] += (s - (t - bp)) + (v - bp)
+		st.sums[gid] = t
+	}
+	if st.need_min && v < st.mins[gid] {
+		st.mins[gid] = v
+	}
+	if st.need_max && v > st.maxs[gid] {
+		st.maxs[gid] = v
+	}
+}
+
+// group_by groups rows by `keys` and computes `aggs` (`sum`, `mean`, `min`, `max`, `count`, `median`, `std`).
 pub fn (df DataFrame) group_by(keys []string, aggs []AggSpec) !DataFrame {
+	return df.group_by_impl(keys, aggs, []bool{}, false)
+}
+
+// group_by_masked groups only rows where `mask[i]` is true by `keys` and computes `aggs`.
+pub fn (df DataFrame) group_by_masked(keys []string, aggs []AggSpec, mask []bool) !DataFrame {
+	if mask.len != df.nrows {
+		return error('frame.DataFrame.group_by_masked: mask len (${mask.len}) != height (${df.nrows})')
+	}
+	return df.group_by_impl(keys, aggs, mask, true)
+}
+
+@[direct_array_access]
+fn (df DataFrame) group_by_impl(keys []string, aggs []AggSpec, mask []bool, has_mask bool) !DataFrame {
 	if keys.len == 0 {
 		return error('frame.DataFrame.group_by: at least one key column is required')
 	}
@@ -591,6 +858,7 @@ pub fn (df DataFrame) group_by(keys []string, aggs []AggSpec) !DataFrame {
 	for k in keys {
 		seen_names[k] = true
 	}
+	mut needs_rows := false
 	for a in aggs {
 		idx := df.col_index[a.column] or {
 			return error('frame.DataFrame.group_by: unknown agg column `${a.column}`')
@@ -605,27 +873,93 @@ pub fn (df DataFrame) group_by(keys []string, aggs []AggSpec) !DataFrame {
 		}
 		seen_names[out_name] = true
 		agg_cols << col
+		if a.op == .median || a.op == .std {
+			needs_rows = true
+		}
 	}
 
-	mut group_map := map[string]int{}
+	if !needs_rows {
+		return df.group_by_streaming(key_cols, aggs, agg_cols, mask, has_mask)
+	}
+
 	mut group_rep_row := []int{}
 	mut group_rows := [][]int{}
 
-	for r in 0 .. df.nrows {
-		gkey := encode_group_key(key_cols, r)
-		if gkey in group_map {
-			gid := group_map[gkey]
-			group_rows[gid] << r
-		} else {
-			gid := group_rep_row.len
-			group_map[gkey] = gid
-			group_rep_row << r
-			group_rows << [r]
+	if key_cols.len == 1 && key_cols[0].dtype == .string {
+		kcol := key_cols[0]
+		kdata := kcol.str_data
+		k_no_nulls := !kcol.has_nulls()
+		mut tbl := new_str_group_table(64)
+		for r in 0 .. df.nrows {
+			if has_mask && !mask[r] {
+				continue
+			}
+			if !k_no_nulls && kcol.is_null(r) {
+				if tbl.null_gid < 0 {
+					tbl.null_gid = group_rep_row.len
+					group_rep_row << r
+					group_rows << [r]
+				} else {
+					group_rows[tbl.null_gid] << r
+				}
+				continue
+			}
+			gid, is_new := tbl.get_or_insert(kdata[r], group_rep_row.len)
+			if is_new {
+				group_rep_row << r
+				group_rows << [r]
+			} else {
+				group_rows[gid] << r
+			}
+		}
+	} else if key_cols.len == 1 && key_cols[0].dtype == .i64 {
+		kcol := key_cols[0]
+		kdata := kcol.i64_data
+		k_no_nulls := !kcol.has_nulls()
+		mut tbl := new_i64_group_table(64)
+		for r in 0 .. df.nrows {
+			if has_mask && !mask[r] {
+				continue
+			}
+			if !k_no_nulls && kcol.is_null(r) {
+				if tbl.null_gid < 0 {
+					tbl.null_gid = group_rep_row.len
+					group_rep_row << r
+					group_rows << [r]
+				} else {
+					group_rows[tbl.null_gid] << r
+				}
+				continue
+			}
+			gid, is_new := tbl.get_or_insert(kdata[r], group_rep_row.len)
+			if is_new {
+				group_rep_row << r
+				group_rows << [r]
+			} else {
+				group_rows[gid] << r
+			}
+		}
+	} else {
+		mut group_map := map[string]int{}
+		for r in 0 .. df.nrows {
+			if has_mask && !mask[r] {
+				continue
+			}
+			gkey := encode_group_key(key_cols, r)
+			if gkey in group_map {
+				gid := group_map[gkey]
+				group_rows[gid] << r
+			} else {
+				gid := group_rep_row.len
+				group_map[gkey] = gid
+				group_rep_row << r
+				group_rows << [r]
+			}
 		}
 	}
 
 	num_groups := group_rep_row.len
-	mut out_cols := []series.Series{cap: keys.len + aggs.len}
+	mut out_cols := []series.Series{cap: key_cols.len + aggs.len}
 	for kc in key_cols {
 		out_cols << kc.take(group_rep_row)!
 	}
@@ -727,7 +1061,375 @@ pub fn (df DataFrame) group_by(keys []string, aggs []AggSpec) !DataFrame {
 		out_cols << series.new_f64_nullable(out_name, vals, valid)!
 	}
 
-	return new(out_cols)
+	return new_owned(out_cols)
+}
+
+@[direct_array_access]
+fn (df DataFrame) group_by_streaming(key_cols []series.Series, aggs []AggSpec, agg_cols []series.Series, mask []bool, has_mask bool) !DataFrame {
+	// Deduplicate source columns across aggregations so e.g. sum/mean/count on
+	// the same column accumulate in a single pass.
+	mut col_to_state := map[string]int{}
+	mut agg_state_idx := []int{len: aggs.len}
+	mut states := []StreamAggState{cap: aggs.len}
+	for ai, a in aggs {
+		sidx := col_to_state[a.column] or {
+			idx := states.len
+			col_to_state[a.column] = idx
+			states << StreamAggState{
+				col: agg_cols[ai]
+			}
+			idx
+		}
+		agg_state_idx[ai] = sidx
+		match a.op {
+			.sum, .mean {
+				states[sidx] = StreamAggState{
+					col:      states[sidx].col
+					need_sum: true
+					need_min: states[sidx].need_min
+					need_max: states[sidx].need_max
+				}
+			}
+			.min {
+				states[sidx] = StreamAggState{
+					col:      states[sidx].col
+					need_sum: states[sidx].need_sum
+					need_min: true
+					need_max: states[sidx].need_max
+				}
+			}
+			.max {
+				states[sidx] = StreamAggState{
+					col:      states[sidx].col
+					need_sum: states[sidx].need_sum
+					need_min: states[sidx].need_min
+					need_max: true
+				}
+			}
+			else {}
+		}
+	}
+
+	mut group_rep_row := []int{cap: 16}
+
+	// Fast specialized path: single string or i64 key + single f64 agg column
+	// computing sum/mean/count without min/max.
+	if key_cols.len == 1 && states.len == 1 && states[0].col.dtype == .f64 && !states[0].need_min
+		&& !states[0].need_max && (key_cols[0].dtype == .string || key_cols[0].dtype == .i64) {
+		kcol := key_cols[0]
+		vcol := states[0].col
+		vdata := vcol.f64_data
+		k_no_nulls := !kcol.has_nulls()
+		v_no_nulls := !vcol.has_nulls()
+		need_sum := states[0].need_sum
+		mut counts := []i64{cap: 16}
+		mut sums := []f64{cap: 16}
+		mut corrs := []f64{cap: 16}
+		if kcol.dtype == .string {
+			kdata := kcol.str_data
+			mut tbl := new_str_group_table(64)
+			if k_no_nulls && v_no_nulls && need_sum {
+				for r in 0 .. df.nrows {
+					if has_mask && !mask[r] {
+						continue
+					}
+					gid, is_new := tbl.get_or_insert(kdata[r], group_rep_row.len)
+					if is_new {
+						group_rep_row << r
+						counts << 0
+						sums << 0.0
+						corrs << 0.0
+					}
+					counts[gid]++
+					v := vdata[r]
+					s := sums[gid]
+					t := s + v
+					bp := t - s
+					corrs[gid] += (s - (t - bp)) + (v - bp)
+					sums[gid] = t
+				}
+			} else {
+				for r in 0 .. df.nrows {
+					if has_mask && !mask[r] {
+						continue
+					}
+					mut gid := 0
+					if !k_no_nulls && kcol.is_null(r) {
+						if tbl.null_gid < 0 {
+							gid = group_rep_row.len
+							tbl.null_gid = gid
+							group_rep_row << r
+							counts << 0
+							if need_sum {
+								sums << 0.0
+								corrs << 0.0
+							}
+						} else {
+							gid = tbl.null_gid
+						}
+					} else {
+						mut is_new := false
+						gid, is_new = tbl.get_or_insert(kdata[r], group_rep_row.len)
+						if is_new {
+							group_rep_row << r
+							counts << 0
+							if need_sum {
+								sums << 0.0
+								corrs << 0.0
+							}
+						}
+					}
+					if v_no_nulls || vcol.is_valid(r) {
+						counts[gid]++
+						if need_sum {
+							v := vdata[r]
+							s := sums[gid]
+							t := s + v
+							bp := t - s
+							corrs[gid] += (s - (t - bp)) + (v - bp)
+							sums[gid] = t
+						}
+					}
+				}
+			}
+		} else {
+			kdata := kcol.i64_data
+			mut tbl := new_i64_group_table(64)
+			for r in 0 .. df.nrows {
+				if has_mask && !mask[r] {
+					continue
+				}
+				mut gid := 0
+				if !k_no_nulls && kcol.is_null(r) {
+					if tbl.null_gid < 0 {
+						gid = group_rep_row.len
+						tbl.null_gid = gid
+						group_rep_row << r
+						counts << 0
+						if need_sum {
+							sums << 0.0
+							corrs << 0.0
+						}
+					} else {
+						gid = tbl.null_gid
+					}
+				} else {
+					mut is_new := false
+					gid, is_new = tbl.get_or_insert(kdata[r], group_rep_row.len)
+					if is_new {
+						group_rep_row << r
+						counts << 0
+						if need_sum {
+							sums << 0.0
+							corrs << 0.0
+						}
+					}
+				}
+				if v_no_nulls || vcol.is_valid(r) {
+					counts[gid]++
+					if need_sum {
+						v := vdata[r]
+						s := sums[gid]
+						t := s + v
+						bp := t - s
+						corrs[gid] += (s - (t - bp)) + (v - bp)
+						sums[gid] = t
+					}
+				}
+			}
+		}
+		states[0].counts = counts
+		states[0].sums = sums
+		states[0].corrs = corrs
+	} else if key_cols.len == 1 && key_cols[0].dtype == .string {
+		kcol := key_cols[0]
+		kdata := kcol.str_data
+		k_no_nulls := !kcol.has_nulls()
+		mut tbl := new_str_group_table(64)
+		for r in 0 .. df.nrows {
+			if has_mask && !mask[r] {
+				continue
+			}
+			mut gid := 0
+			if !k_no_nulls && kcol.is_null(r) {
+				if tbl.null_gid < 0 {
+					gid = group_rep_row.len
+					tbl.null_gid = gid
+					group_rep_row << r
+					for mut st in states {
+						st.push_group()
+					}
+				} else {
+					gid = tbl.null_gid
+				}
+			} else {
+				mut is_new := false
+				gid, is_new = tbl.get_or_insert(kdata[r], group_rep_row.len)
+				if is_new {
+					group_rep_row << r
+					for mut st in states {
+						st.push_group()
+					}
+				}
+			}
+			for mut st in states {
+				st.update(gid, r)
+			}
+		}
+	} else if key_cols.len == 1 && key_cols[0].dtype == .i64 {
+		kcol := key_cols[0]
+		kdata := kcol.i64_data
+		k_no_nulls := !kcol.has_nulls()
+		mut tbl := new_i64_group_table(64)
+		for r in 0 .. df.nrows {
+			if has_mask && !mask[r] {
+				continue
+			}
+			mut gid := 0
+			if !k_no_nulls && kcol.is_null(r) {
+				if tbl.null_gid < 0 {
+					gid = group_rep_row.len
+					tbl.null_gid = gid
+					group_rep_row << r
+					for mut st in states {
+						st.push_group()
+					}
+				} else {
+					gid = tbl.null_gid
+				}
+			} else {
+				mut is_new := false
+				gid, is_new = tbl.get_or_insert(kdata[r], group_rep_row.len)
+				if is_new {
+					group_rep_row << r
+					for mut st in states {
+						st.push_group()
+					}
+				}
+			}
+			for mut st in states {
+				st.update(gid, r)
+			}
+		}
+	} else if key_cols.len == 1 && key_cols[0].dtype == .bool {
+		kcol := key_cols[0]
+		kdata := kcol.bool_data
+		k_no_nulls := !kcol.has_nulls()
+		mut false_gid := -1
+		mut true_gid := -1
+		mut null_gid := -1
+		for r in 0 .. df.nrows {
+			if has_mask && !mask[r] {
+				continue
+			}
+			mut gid := 0
+			if !k_no_nulls && kcol.is_null(r) {
+				if null_gid < 0 {
+					null_gid = group_rep_row.len
+					group_rep_row << r
+					for mut st in states {
+						st.push_group()
+					}
+				}
+				gid = null_gid
+			} else if kdata[r] {
+				if true_gid < 0 {
+					true_gid = group_rep_row.len
+					group_rep_row << r
+					for mut st in states {
+						st.push_group()
+					}
+				}
+				gid = true_gid
+			} else {
+				if false_gid < 0 {
+					false_gid = group_rep_row.len
+					group_rep_row << r
+					for mut st in states {
+						st.push_group()
+					}
+				}
+				gid = false_gid
+			}
+			for mut st in states {
+				st.update(gid, r)
+			}
+		}
+	} else {
+		mut group_map := map[string]int{}
+		for r in 0 .. df.nrows {
+			if has_mask && !mask[r] {
+				continue
+			}
+			gkey := encode_group_key(key_cols, r)
+			mut gid := 0
+			if gkey in group_map {
+				gid = group_map[gkey]
+			} else {
+				gid = group_rep_row.len
+				group_map[gkey] = gid
+				group_rep_row << r
+				for mut st in states {
+					st.push_group()
+				}
+			}
+			for mut st in states {
+				st.update(gid, r)
+			}
+		}
+	}
+
+	num_groups := group_rep_row.len
+	mut out_cols := []series.Series{cap: key_cols.len + aggs.len}
+	for kc in key_cols {
+		out_cols << kc.take(group_rep_row)!
+	}
+
+	for ai, a in aggs {
+		st := states[agg_state_idx[ai]]
+		out_name := a.output_name()
+		if a.op == .count {
+			out_cols << series.new_i64(out_name, st.counts)
+			continue
+		}
+		mut vals := []f64{len: num_groups}
+		mut valid := []bool{len: num_groups}
+		for gid in 0 .. num_groups {
+			cnt := st.counts[gid]
+			if cnt == 0 {
+				continue
+			}
+			valid[gid] = true
+			vals[gid] = match a.op {
+				.sum {
+					if math.is_finite(st.sums[gid]) {
+						st.sums[gid] + st.corrs[gid]
+					} else {
+						st.sums[gid]
+					}
+				}
+				.mean {
+					total := if math.is_finite(st.sums[gid]) {
+						st.sums[gid] + st.corrs[gid]
+					} else {
+						st.sums[gid]
+					}
+					total / f64(cnt)
+				}
+				.min {
+					st.mins[gid]
+				}
+				.max {
+					st.maxs[gid]
+				}
+				else {
+					0.0
+				}
+			}
+		}
+		out_cols << series.new_f64_nullable(out_name, vals, valid)!
+	}
+	return new_owned(out_cols)
 }
 
 fn encode_join_key(col series.Series, row int) ?string {

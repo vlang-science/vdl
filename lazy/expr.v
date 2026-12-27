@@ -377,18 +377,33 @@ pub fn combine_conjunctions(preds []Expr) ?Expr {
 	return acc
 }
 
+@[inline]
+fn col_view(df frame.DataFrame, name string) !series.Series {
+	idx := df.column_index(name)!
+	return df.columns[idx]
+}
+
 // eval_mask evaluates a boolean predicate expression across all rows of `df`.
+@[direct_array_access]
 pub fn (e Expr) eval_mask(df frame.DataFrame) ![]bool {
 	n := df.height()
 	match e {
 		ColRef {
-			s := df.column(e.name)!
+			s := col_view(df, e.name)!
 			if s.dtype != .bool {
 				return error('lazy.Expr.eval_mask: column `${e.name}` must be bool for bare predicate, got ${s.dtype}')
 			}
 			mut mask := []bool{len: n}
-			for i in 0 .. n {
-				mask[i] = s.is_valid(i) && s.bool_data[i]
+			if !s.has_nulls() {
+				bdata := s.bool_data
+				for i in 0 .. n {
+					mask[i] = bdata[i]
+				}
+			} else {
+				bdata := s.bool_data
+				for i in 0 .. n {
+					mask[i] = s.is_valid(i) && bdata[i]
+				}
 			}
 			return mask
 		}
@@ -408,10 +423,12 @@ pub fn (e Expr) eval_mask(df frame.DataFrame) ![]bool {
 				.is_null {
 					inner_expr := e.inner.expr
 					if inner_expr is ColRef {
-						c := df.column(inner_expr.name)!
+						c := col_view(df, inner_expr.name)!
 						mut mask := []bool{len: n}
-						for i in 0 .. n {
-							mask[i] = c.is_null(i)
+						if c.has_nulls() {
+							for i in 0 .. n {
+								mask[i] = c.is_null(i)
+							}
 						}
 						return mask
 					}
@@ -420,7 +437,10 @@ pub fn (e Expr) eval_mask(df frame.DataFrame) ![]bool {
 				.is_not_null {
 					inner_expr := e.inner.expr
 					if inner_expr is ColRef {
-						c := df.column(inner_expr.name)!
+						c := col_view(df, inner_expr.name)!
+						if !c.has_nulls() {
+							return []bool{len: n, init: true}
+						}
 						mut mask := []bool{len: n}
 						for i in 0 .. n {
 							mask[i] = c.is_valid(i)
@@ -535,7 +555,7 @@ fn (e Expr) eval_numeric(df frame.DataFrame) !([]f64, []bool) {
 	n := df.height()
 	match e {
 		ColRef {
-			c := df.column(e.name)!
+			c := col_view(df, e.name)!
 			if c.dtype != .f64 && c.dtype != .i64 {
 				return error('lazy.Expr.eval: column `${e.name}` must be numeric, got ${c.dtype}')
 			}
@@ -606,10 +626,10 @@ fn (e Expr) eval_numeric(df frame.DataFrame) !([]f64, []bool) {
 
 fn eval_comparison(df frame.DataFrame, op BinOp, left Expr, right Expr) ![]bool {
 	n := df.height()
-	mut mask := []bool{len: n}
 	if left is ColRef && right is ColRef {
-		lc := df.column(left.name)!
-		rc := df.column(right.name)!
+		lc := col_view(df, left.name)!
+		rc := col_view(df, right.name)!
+		mut mask := []bool{len: n}
 		for i in 0 .. n {
 			if lc.is_null(i) || rc.is_null(i) {
 				mask[i] = false
@@ -620,15 +640,16 @@ fn eval_comparison(df frame.DataFrame, op BinOp, left Expr, right Expr) ![]bool 
 		return mask
 	}
 	if left is ColRef && !(right is ColRef) && !(right is BinaryExpr) {
-		c := df.column(left.name)!
+		c := col_view(df, left.name)!
 		return eval_col_vs_lit(c, op, right, false)
 	}
 	if right is ColRef && !(left is ColRef) && !(left is BinaryExpr) {
-		c := df.column(right.name)!
+		c := col_view(df, right.name)!
 		return eval_col_vs_lit(c, op, left, true)
 	}
 	// General numeric path: arithmetic expressions and numeric literals on
 	// either side. Null on either side compares false, as in the fast paths.
+	mut mask := []bool{len: n}
 	lv, lvalid := left.eval_numeric(df)!
 	rv, rvalid := right.eval_numeric(df)!
 	for i in 0 .. n {
@@ -639,43 +660,130 @@ fn eval_comparison(df frame.DataFrame, op BinOp, left Expr, right Expr) ![]bool 
 	return mask
 }
 
+@[direct_array_access]
+fn eval_f64_vs_lit(data []f64, c series.Series, val f64, op BinOp) []bool {
+	n := data.len
+	mut mask := []bool{len: n}
+	if !c.has_nulls() {
+		match op {
+			.eq {
+				for i in 0 .. n {
+					mask[i] = data[i] == val
+				}
+			}
+			.ne {
+				for i in 0 .. n {
+					mask[i] = data[i] != val
+				}
+			}
+			.lt {
+				for i in 0 .. n {
+					mask[i] = data[i] < val
+				}
+			}
+			.le {
+				for i in 0 .. n {
+					mask[i] = data[i] <= val
+				}
+			}
+			.gt {
+				for i in 0 .. n {
+					mask[i] = data[i] > val
+				}
+			}
+			.ge {
+				for i in 0 .. n {
+					mask[i] = data[i] >= val
+				}
+			}
+			else {}
+		}
+		return mask
+	}
+	for i in 0 .. n {
+		if c.is_valid(i) {
+			mask[i] = cmp_f64(data[i], val, op)
+		}
+	}
+	return mask
+}
+
+@[direct_array_access]
+fn eval_i64_vs_lit(data []i64, c series.Series, val i64, op BinOp) []bool {
+	n := data.len
+	mut mask := []bool{len: n}
+	if !c.has_nulls() {
+		match op {
+			.eq {
+				for i in 0 .. n {
+					mask[i] = data[i] == val
+				}
+			}
+			.ne {
+				for i in 0 .. n {
+					mask[i] = data[i] != val
+				}
+			}
+			.lt {
+				for i in 0 .. n {
+					mask[i] = data[i] < val
+				}
+			}
+			.le {
+				for i in 0 .. n {
+					mask[i] = data[i] <= val
+				}
+			}
+			.gt {
+				for i in 0 .. n {
+					mask[i] = data[i] > val
+				}
+			}
+			.ge {
+				for i in 0 .. n {
+					mask[i] = data[i] >= val
+				}
+			}
+			else {}
+		}
+		return mask
+	}
+	for i in 0 .. n {
+		if c.is_valid(i) {
+			mask[i] = cmp_i64(data[i], val, op)
+		}
+	}
+	return mask
+}
+
+@[direct_array_access]
 fn eval_col_vs_lit(c series.Series, op BinOp, lit Expr, swap bool) ![]bool {
 	n := c.len()
-	mut mask := []bool{len: n}
 	eff_op := if swap { flip_op(op) } else { op }
 	match lit {
 		LitF64 {
-			if c.dtype != .f64 && c.dtype != .i64 {
-				return error('lazy: cannot compare ${c.dtype} column `${c.name}` with f64 literal')
+			if c.dtype == .f64 {
+				return eval_f64_vs_lit(c.f64_data, c, lit.val, eff_op)
 			}
-			for i in 0 .. n {
-				if c.is_null(i) {
-					continue
+			if c.dtype == .i64 {
+				mut mask := []bool{len: n}
+				idata := c.i64_data
+				no_nulls := !c.has_nulls()
+				for i in 0 .. n {
+					if no_nulls || c.is_valid(i) {
+						mask[i] = cmp_f64(f64(idata[i]), lit.val, eff_op)
+					}
 				}
-				v := if c.dtype == .f64 { c.f64_data[i] } else { f64(c.i64_data[i]) }
-				mask[i] = cmp_f64(v, lit.val, eff_op)
+				return mask
 			}
-			return mask
+			return error('lazy: cannot compare ${c.dtype} column `${c.name}` with f64 literal')
 		}
 		LitI64 {
 			if c.dtype == .i64 {
-				for i in 0 .. n {
-					if c.is_null(i) {
-						continue
-					}
-					mask[i] = cmp_i64(c.i64_data[i], lit.val, eff_op)
-				}
-				return mask
+				return eval_i64_vs_lit(c.i64_data, c, lit.val, eff_op)
 			}
 			if c.dtype == .f64 {
-				lv := f64(lit.val)
-				for i in 0 .. n {
-					if c.is_null(i) {
-						continue
-					}
-					mask[i] = cmp_f64(c.f64_data[i], lv, eff_op)
-				}
-				return mask
+				return eval_f64_vs_lit(c.f64_data, c, f64(lit.val), eff_op)
 			}
 			return error('lazy: cannot compare ${c.dtype} column `${c.name}` with i64 literal')
 		}
@@ -683,11 +791,13 @@ fn eval_col_vs_lit(c series.Series, op BinOp, lit Expr, swap bool) ![]bool {
 			if c.dtype != .string {
 				return error('lazy: cannot compare ${c.dtype} column `${c.name}` with string literal')
 			}
+			mut mask := []bool{len: n}
+			sdata := c.str_data
+			no_nulls := !c.has_nulls()
 			for i in 0 .. n {
-				if c.is_null(i) {
-					continue
+				if no_nulls || c.is_valid(i) {
+					mask[i] = cmp_str(sdata[i], lit.val, eff_op)
 				}
-				mask[i] = cmp_str(c.str_data[i], lit.val, eff_op)
 			}
 			return mask
 		}
@@ -698,14 +808,13 @@ fn eval_col_vs_lit(c series.Series, op BinOp, lit Expr, swap bool) ![]bool {
 			if eff_op != .eq && eff_op != .ne {
 				return error('lazy: ordering comparison `${eff_op}` unsupported for bool column `${c.name}`')
 			}
+			mut mask := []bool{len: n}
+			bdata := c.bool_data
+			no_nulls := !c.has_nulls()
+			want_eq := eff_op == .eq
 			for i in 0 .. n {
-				if c.is_null(i) {
-					continue
-				}
-				mask[i] = if eff_op == .eq {
-					c.bool_data[i] == lit.val
-				} else {
-					c.bool_data[i] != lit.val
+				if no_nulls || c.is_valid(i) {
+					mask[i] = if want_eq { bdata[i] == lit.val } else { bdata[i] != lit.val }
 				}
 			}
 			return mask

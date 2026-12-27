@@ -1,7 +1,9 @@
 module lazy
 
+import math
 import strings
 import vdl.frame
+import vdl.series
 
 // ScanPlan represents the leaf scan over an in-memory `frame.DataFrame` with
 // optional pruned column projection and pushed-down filter predicates.
@@ -492,18 +494,35 @@ pub fn (lf LazyFrame) collect() !frame.DataFrame {
 fn execute_plan(plan LogicalPlan) !frame.DataFrame {
 	match plan {
 		ScanPlan {
-			mut df := if plan.projected_cols.len > 0 {
+			if plan.pushed_filters.len > 0 {
+				if combined := combine_conjunctions(plan.pushed_filters) {
+					if plan.projected_cols.len > 0 {
+						mut col_idxs := []int{cap: plan.projected_cols.len}
+						for name in plan.projected_cols {
+							col_idxs << plan.source.column_index(name)!
+						}
+						mask := combined.eval_mask(plan.source)!
+						mut indices := []int{cap: plan.source.height()}
+						for i, keep in mask {
+							if keep {
+								indices << i
+							}
+						}
+						mut cols := []series.Series{cap: col_idxs.len}
+						for ci in col_idxs {
+							cols << plan.source.columns[ci].take(indices)!
+						}
+						return frame.new_owned(cols)
+					}
+					mask := combined.eval_mask(plan.source)!
+					return plan.source.filter_mask(mask)
+				}
+			}
+			return if plan.projected_cols.len > 0 {
 				plan.source.select(plan.projected_cols)!
 			} else {
 				plan.source
 			}
-			if plan.pushed_filters.len > 0 {
-				if combined := combine_conjunctions(plan.pushed_filters) {
-					mask := combined.eval_mask(df)!
-					df = df.filter_mask(mask)!
-				}
-			}
-			return df
 		}
 		FilterPlan {
 			df := execute_plan(plan.input.plan)!
@@ -515,7 +534,26 @@ fn execute_plan(plan LogicalPlan) !frame.DataFrame {
 			return df.select(plan.columns)
 		}
 		AggregatePlan {
-			df := execute_plan(plan.input.plan)!
+			// Fused Scan -> Aggregate path: avoid materializing projected or
+			// filtered intermediate DataFrames when aggregating straight over a Scan.
+			input_plan := plan.input.plan
+			if input_plan is ScanPlan {
+				for name in input_plan.projected_cols {
+					_ = input_plan.source.column_index(name)!
+				}
+				if input_plan.pushed_filters.len == 0 {
+					return input_plan.source.group_by(plan.keys, plan.aggs)
+				}
+				if fused := try_fused_scan_f64_agg(input_plan, plan.keys, plan.aggs) {
+					return fused
+				}
+				if combined := combine_conjunctions(input_plan.pushed_filters) {
+					mask := combined.eval_mask(input_plan.source)!
+					return input_plan.source.group_by_masked(plan.keys, plan.aggs, mask)
+				}
+				return input_plan.source.group_by(plan.keys, plan.aggs)
+			}
+			df := execute_plan(input_plan)!
 			return df.group_by(plan.keys, plan.aggs)
 		}
 		LimitPlan {
@@ -557,4 +595,182 @@ fn intersect_ordered(base []string, required []string) []string {
 		}
 	}
 	return if out.len > 0 { out } else { base.clone() }
+}
+
+// try_fused_scan_f64_agg executes the common single-predicate f64 filter +
+// single string-key streaming sum/mean/count aggregation in one zero-mask pass.
+@[direct_array_access]
+fn try_fused_scan_f64_agg(scan ScanPlan, keys []string, aggs []frame.AggSpec) ?frame.DataFrame {
+	if scan.pushed_filters.len != 1 || keys.len != 1 || aggs.len == 0 {
+		return none
+	}
+	pred := scan.pushed_filters[0]
+	if pred !is BinaryExpr {
+		return none
+	}
+	bin := pred as BinaryExpr
+	if bin.op !in [.gt, .ge, .lt, .le, .eq, .ne] {
+		return none
+	}
+	mut fcol_name := ''
+	mut threshold := 0.0
+	mut eff_op := bin.op
+	l_expr := bin.left.expr
+	r_expr := bin.right.expr
+	if l_expr is ColRef && r_expr is LitF64 {
+		fcol_name = l_expr.name
+		threshold = r_expr.val
+	} else if r_expr is ColRef && l_expr is LitF64 {
+		fcol_name = r_expr.name
+		threshold = l_expr.val
+		eff_op = flip_op(bin.op)
+	} else {
+		return none
+	}
+
+	df := scan.source
+	f_idx := df.column_index(fcol_name) or { return none }
+	k_idx := df.column_index(keys[0]) or { return none }
+	fcol := df.columns[f_idx]
+	kcol := df.columns[k_idx]
+	if fcol.dtype != .f64 || fcol.has_nulls() || kcol.dtype != .string || kcol.has_nulls() {
+		return none
+	}
+
+	vcol_name := aggs[0].column
+	v_idx := df.column_index(vcol_name) or { return none }
+	vcol := df.columns[v_idx]
+	if vcol.dtype != .f64 || vcol.has_nulls() {
+		return none
+	}
+	mut seen_names := map[string]bool{}
+	seen_names[keys[0]] = true
+	for a in aggs {
+		if a.column != vcol_name {
+			return none
+		}
+		if a.op !in [.sum, .mean, .count] {
+			return none
+		}
+		out_name := a.output_name()
+		if out_name in seen_names {
+			return none
+		}
+		seen_names[out_name] = true
+	}
+
+	// Open-addressing string key table sized at 64 (grows if cardinality > 32).
+	mut t_cap := 64
+	mut t_mask := u64(t_cap - 1)
+	mut t_keys := []string{len: t_cap}
+	mut t_hashes := []u64{len: t_cap}
+	mut t_gids := []int{len: t_cap, init: -1}
+	mut t_count := 0
+
+	mut group_rep_row := []int{cap: 16}
+	mut counts := []i64{cap: 16}
+	mut sums := []f64{cap: 16}
+	mut corrs := []f64{cap: 16}
+
+	fdata := fcol.f64_data
+	kdata := kcol.str_data
+	vdata := vcol.f64_data
+	nrows := df.height()
+
+	for r in 0 .. nrows {
+		fv := fdata[r]
+		pass := match eff_op {
+			.gt { fv > threshold }
+			.ge { fv >= threshold }
+			.lt { fv < threshold }
+			.le { fv <= threshold }
+			.eq { fv == threshold }
+			.ne { fv != threshold }
+			else { false }
+		}
+		if !pass {
+			continue
+		}
+		key := kdata[r]
+		mut h := u64(0xcbf29ce484222325)
+		for bi in 0 .. key.len {
+			h ^= u64(key[bi])
+			h *= u64(0x100000001b3)
+		}
+		mut slot := int(h & t_mask)
+		mut gid := -1
+		for {
+			cur := t_gids[slot]
+			if cur < 0 {
+				gid = group_rep_row.len
+				t_keys[slot] = key
+				t_hashes[slot] = h
+				t_gids[slot] = gid
+				t_count++
+				group_rep_row << r
+				counts << 0
+				sums << 0.0
+				corrs << 0.0
+				if t_count * 2 >= t_cap {
+					new_cap := t_cap * 2
+					new_mask := u64(new_cap - 1)
+					mut nk := []string{len: new_cap}
+					mut nh := []u64{len: new_cap}
+					mut ng := []int{len: new_cap, init: -1}
+					for si in 0 .. t_cap {
+						og := t_gids[si]
+						if og < 0 {
+							continue
+						}
+						mut ns := int(t_hashes[si] & new_mask)
+						for ng[ns] >= 0 {
+							ns = int((u64(ns) + 1) & new_mask)
+						}
+						nk[ns] = t_keys[si]
+						nh[ns] = t_hashes[si]
+						ng[ns] = og
+					}
+					t_cap = new_cap
+					t_mask = new_mask
+					unsafe {
+						t_keys = nk
+						t_hashes = nh
+						t_gids = ng
+					}
+				}
+				break
+			}
+			if t_hashes[slot] == h && t_keys[slot].len == key.len
+				&& (t_keys[slot].str == key.str || t_keys[slot] == key) {
+				gid = cur
+				break
+			}
+			slot = int((u64(slot) + 1) & t_mask)
+		}
+		counts[gid]++
+		v := vdata[r]
+		s := sums[gid]
+		t := s + v
+		bp := t - s
+		corrs[gid] += (s - (t - bp)) + (v - bp)
+		sums[gid] = t
+	}
+
+	num_groups := group_rep_row.len
+	mut out_cols := []series.Series{cap: 1 + aggs.len}
+	out_cols << kcol.take(group_rep_row) or { return none }
+	for a in aggs {
+		out_name := a.output_name()
+		if a.op == .count {
+			out_cols << series.new_i64(out_name, counts)
+			continue
+		}
+		mut vals := []f64{len: num_groups}
+		for g in 0 .. num_groups {
+			total := if math.is_finite(sums[g]) { sums[g] + corrs[g] } else { sums[g] }
+			vals[g] = if a.op == .sum { total } else { total / f64(counts[g]) }
+		}
+		out_cols << series.new_f64(out_name, vals)
+	}
+	return frame.new_owned(out_cols) or { return none }
 }

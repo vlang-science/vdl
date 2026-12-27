@@ -117,3 +117,88 @@ fn test_fast_decimal_parsers_match_strconv() {
 		}
 	}
 }
+
+fn test_fast_csv_direct_demotions_nulls_and_edge_cases() {
+	// 1. Demotions: bool->string (preserving original casing), i64->f64 (including >2^53),
+	//    i64->string (preserving untrimmed text), f64->string, leading nulls, all-null col.
+	csv_demote := 'b2s,i2f,i2s,f2s,lead_null,all_null\n' +
+		'TRUE,9007199254740993, 10 ,1.50,NA,null\n' +
+		'False,42,20,2.25,NULL,\n' +
+		'maybe,3.5,oops,bad,99,NA\n'
+	df := from_csv(csv_demote)!
+	assert df.height() == 3
+	assert df.column('b2s')!.dtype == .string
+	assert df.column('b2s')!.get_string(0)! == 'TRUE'
+	assert df.column('b2s')!.get_string(1)! == 'False'
+	assert df.column('b2s')!.get_string(2)! == 'maybe'
+
+	assert df.column('i2f')!.dtype == .f64
+	assert df.column('i2f')!.get_f64(0)! == strconv.atof64('9007199254740993')!
+	assert df.column('i2f')!.get_f64(1)! == 42.0
+	assert df.column('i2f')!.get_f64(2)! == 3.5
+
+	assert df.column('i2s')!.dtype == .string
+	assert df.column('i2s')!.get_string(0)! == ' 10 '
+	assert df.column('i2s')!.get_string(2)! == 'oops'
+
+	assert df.column('f2s')!.dtype == .string
+	assert df.column('f2s')!.get_string(0)! == '1.50'
+	assert df.column('f2s')!.get_string(2)! == 'bad'
+
+	assert df.column('lead_null')!.dtype == .i64
+	assert df.column('lead_null')!.is_null(0)
+	assert df.column('lead_null')!.is_null(1)
+	assert df.column('lead_null')!.get_i64(2)! == 99
+
+	assert df.column('all_null')!.dtype == .string
+	assert df.column('all_null')!.null_count() == 3
+
+	// 2. Late nulls across byte boundaries (> 8 rows before first null).
+	mut lines := ['k,v']
+	for i in 0 .. 20 {
+		if i == 11 || i == 19 {
+			lines << 'key_${i},NA'
+		} else {
+			lines << 'key_${i},${i}'
+		}
+	}
+	df_late := from_csv(lines.join('\n') + '\n')!
+	assert df_late.height() == 20
+	vcol := df_late.column('v')!
+	assert vcol.dtype == .i64 && vcol.null_count() == 2
+	assert vcol.is_valid(10) && vcol.get_i64(10)! == 10
+	assert vcol.is_null(11) && vcol.is_valid(12) && vcol.get_i64(12)! == 12 && vcol.is_null(19)
+
+	// 3. Header-only CSV, CRLF, short/wide rows, infer_types=false, custom null_tokens.
+	hdr_only := from_csv('a,b\n')!
+	assert hdr_only.height() == 0 && hdr_only.width() == 2
+
+	ragged := from_csv('a,b\r\n1,\r\n2,3,4\r\n5\r\n')!
+	assert ragged.height() == 3
+	assert ragged.column('a')!.get_i64(0)! == 1 && ragged.column('b')!.is_null(0)
+	assert ragged.column('a')!.get_i64(1)! == 2 && ragged.column('b')!.get_i64(1)! == 3
+	assert ragged.column('a')!.get_i64(2)! == 5 && ragged.column('b')!.is_null(2)
+
+	no_infer := from_csv('x,y\n1,true\n2,false\n', infer_types: false)!
+	assert no_infer.column('x')!.dtype == .string && no_infer.column('y')!.dtype == .string
+
+	custom_null_i := from_csv('x\n1\nMISSING\n', null_tokens: ['MISSING'])!
+	assert custom_null_i.column('x')!.dtype == .i64
+	assert custom_null_i.column('x')!.get_i64(0)! == 1 && custom_null_i.column('x')!.is_null(1)
+
+	custom_null_s := from_csv('x,y\n1,a\nMISSING,b\n,c\n', null_tokens: ['MISSING'])!
+	assert custom_null_s.column('x')!.dtype == .string
+	assert !custom_null_s.column('x')!.is_null(0) && custom_null_s.column('x')!.is_null(1)
+	assert !custom_null_s.column('x')!.is_null(2) && custom_null_s.column('x')!.get_string(2)! == ''
+
+	// 4. High-cardinality strings (> 256 unique values exercising string cache collisions).
+	mut hc_lines := ['id,tag']
+	for i in 0 .. 400 {
+		hc_lines << '${i},unique_tag_${i}'
+	}
+	df_hc := from_csv(hc_lines.join('\n') + '\n')!
+	assert df_hc.height() == 400
+	tcol := df_hc.column('tag')!
+	assert tcol.get_string(0)! == 'unique_tag_0'
+	assert tcol.get_string(399)! == 'unique_tag_399'
+}
