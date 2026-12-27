@@ -189,6 +189,44 @@ pub fn new_from_parts(name string, dtype DType, validity ValidityBitmap, f64_dat
 	}
 }
 
+// new_from_parts_owned constructs a Series from typed storage and a prebuilt
+// ValidityBitmap, taking ownership of the slices without cloning.
+pub fn new_from_parts_owned(name string, dtype DType, validity ValidityBitmap, f64_data []f64, i64_data []i64, str_data []string, bool_data []bool) !Series {
+	n := validity.len
+	match dtype {
+		.f64 {
+			if f64_data.len != n {
+				return error('series.new_from_parts_owned: f64_data.len (${f64_data.len}) != validity.len (${n})')
+			}
+		}
+		.i64 {
+			if i64_data.len != n {
+				return error('series.new_from_parts_owned: i64_data.len (${i64_data.len}) != validity.len (${n})')
+			}
+		}
+		.string {
+			if str_data.len != n {
+				return error('series.new_from_parts_owned: str_data.len (${str_data.len}) != validity.len (${n})')
+			}
+		}
+		.bool {
+			if bool_data.len != n {
+				return error('series.new_from_parts_owned: bool_data.len (${bool_data.len}) != validity.len (${n})')
+			}
+		}
+	}
+	return Series{
+		name:      name
+		dtype:     dtype
+		len:       n
+		validity:  validity
+		f64_data:  f64_data
+		i64_data:  i64_data
+		str_data:  str_data
+		bool_data: bool_data
+	}
+}
+
 // len returns the total row count (including nulls).
 @[inline]
 pub fn (s Series) len() int {

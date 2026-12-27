@@ -102,6 +102,35 @@ pub fn ValidityBitmap.from_bytes(bytes []u8, n int) !ValidityBitmap {
 	}
 }
 
+// ValidityBitmap.from_packed_owned constructs a ValidityBitmap from already-packed LSB-first
+// `bytes` and a precomputed `null_count` without cloning or rescanning.
+pub fn ValidityBitmap.from_packed_owned(bytes []u8, n int, null_count int) !ValidityBitmap {
+	if n < 0 {
+		return error('series.ValidityBitmap.from_packed_owned: length must be non-negative, got ${n}')
+	}
+	if null_count < 0 || null_count > n {
+		return error('series.ValidityBitmap.from_packed_owned: invalid null_count ${null_count} for len=${n}')
+	}
+	if null_count == 0 {
+		return ValidityBitmap{
+			len:            n
+			bytes:          []u8{}
+			all_valid_fast: true
+			cached_nulls:   0
+		}
+	}
+	needed := (n + 7) / 8
+	if bytes.len < needed {
+		return error('series.ValidityBitmap.from_packed_owned: expected at least ${needed} bytes for len=${n}, got ${bytes.len}')
+	}
+	return ValidityBitmap{
+		len:            n
+		bytes:          if bytes.len == needed { bytes } else { bytes[..needed] }
+		all_valid_fast: false
+		cached_nulls:   null_count
+	}
+}
+
 // is_valid returns true if row `idx` is non-null. Out-of-bounds returns false.
 @[inline]
 pub fn (b ValidityBitmap) is_valid(idx int) bool {

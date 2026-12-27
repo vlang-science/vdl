@@ -199,3 +199,124 @@ fn test_lazy_limit_blocks_filter_pushdown() {
 	// First 2 rows are ('us', 'eu'), so filtering for 'apac' after limit(2) must return 0 rows.
 	assert res.height() == 0
 }
+
+fn test_lazy_fused_scan_filter_aggregate_parity() {
+	df := sample_events_df()!
+	// Filter + multi-agg over nullable amount column via fused Scan->Aggregate path.
+	lazy_res := scan(df)
+		.filter(gt(col('amount'), lit_f64(12.0)))
+		.group_by_agg(['region'], [
+			frame.AggSpec{
+				column: 'amount'
+				op:     .sum
+			},
+			frame.AggSpec{
+				column: 'amount'
+				op:     .mean
+			},
+			frame.AggSpec{
+				column: 'amount'
+				op:     .count
+			},
+			frame.AggSpec{
+				column: 'amount'
+				op:     .min
+			},
+			frame.AggSpec{
+				column: 'amount'
+				op:     .max
+			},
+		])
+		.collect()!
+
+	eager_filtered := df.filter(fn (r frame.RowView) bool {
+		return !r.is_null('amount') && (r.get_f64('amount') or { 0.0 }) > 12.0
+	})!
+	eager_res := eager_filtered.group_by(['region'], [
+		frame.AggSpec{
+			column: 'amount'
+			op:     .sum
+		},
+		frame.AggSpec{
+			column: 'amount'
+			op:     .mean
+		},
+		frame.AggSpec{
+			column: 'amount'
+			op:     .count
+		},
+		frame.AggSpec{
+			column: 'amount'
+			op:     .min
+		},
+		frame.AggSpec{
+			column: 'amount'
+			op:     .max
+		},
+	])!
+
+	assert lazy_res.height() == eager_res.height()
+	for r in 0 .. lazy_res.height() {
+		assert lazy_res.column('region')!.get_string(r)! == eager_res.column('region')!.get_string(r)!
+		assert lazy_res.column('amount_count')!.get_i64(r)! == eager_res.column('amount_count')!.get_i64(r)!
+		assert math.abs(lazy_res.column('amount_sum')!.get_f64(r)! - eager_res.column('amount_sum')!.get_f64(r)!) < 1e-12
+		assert math.abs(lazy_res.column('amount_mean')!.get_f64(r)! - eager_res.column('amount_mean')!.get_f64(r)!) < 1e-12
+		assert math.abs(lazy_res.column('amount_min')!.get_f64(r)! - eager_res.column('amount_min')!.get_f64(r)!) < 1e-12
+		assert math.abs(lazy_res.column('amount_max')!.get_f64(r)! - eager_res.column('amount_max')!.get_f64(r)!) < 1e-12
+	}
+
+	// Non-null f64 filter + high-cardinality string key (> 32 groups) exercises
+	// the zero-mask fused scan-filter-aggregate path and its table rehash.
+	n := 200
+	mut regs := []string{cap: n}
+	mut scores := []f64{cap: n}
+	for i in 0 .. n {
+		regs << 'r_${i % 50}'
+		scores << f64(i)
+	}
+	dense_df := frame.new([
+		series.new_string('region', regs),
+		series.new_f64('score', scores),
+	])!
+	fused_res := scan(dense_df)
+		.filter(gt(col('score'), lit_f64(50.0)))
+		.group_by_agg(['region'], [
+			frame.AggSpec{
+				column: 'score'
+				op:     .sum
+			},
+			frame.AggSpec{
+				column: 'score'
+				op:     .mean
+			},
+			frame.AggSpec{
+				column: 'score'
+				op:     .count
+			},
+		])
+		.collect()!
+	ref_filtered := dense_df.filter(fn (r frame.RowView) bool {
+		return (r.get_f64('score') or { 0.0 }) > 50.0
+	})!
+	ref_res := ref_filtered.group_by(['region'], [
+		frame.AggSpec{
+			column: 'score'
+			op:     .sum
+		},
+		frame.AggSpec{
+			column: 'score'
+			op:     .mean
+		},
+		frame.AggSpec{
+			column: 'score'
+			op:     .count
+		},
+	])!
+	assert fused_res.height() == ref_res.height()
+	for r in 0 .. fused_res.height() {
+		assert fused_res.column('region')!.get_string(r)! == ref_res.column('region')!.get_string(r)!
+		assert fused_res.column('score_count')!.get_i64(r)! == ref_res.column('score_count')!.get_i64(r)!
+		assert math.abs(fused_res.column('score_sum')!.get_f64(r)! - ref_res.column('score_sum')!.get_f64(r)!) < 1e-9
+		assert math.abs(fused_res.column('score_mean')!.get_f64(r)! - ref_res.column('score_mean')!.get_f64(r)!) < 1e-9
+	}
+}

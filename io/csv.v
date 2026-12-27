@@ -49,38 +49,29 @@ pub fn from_csv(text string, cfg CsvReadConfig) !frame.DataFrame {
 	if cfg.max_bytes > 0 && text.len > cfg.max_bytes {
 		return error('io.from_csv: CSV byte size (${text.len}) exceeds max_bytes (${cfg.max_bytes})')
 	}
-	null_tokens := cfg.null_tokens
 
-	// Fields are distributed straight into columns as records arrive, so
-	// no intermediate [][]string row matrix (and no second transpose
-	// pass over every cell) is ever materialized.
-	mut reader := csv.new_reader(text, delimiter: cfg.delimiter, comment: cfg.comment)
 	// Fast path: when the input has no quoted fields, no comment byte and no
-	// bare carriage returns, the vlib reader's record semantics reduce to
-	// "split every non-empty line on the delimiter" (empty lines are skipped,
-	// a trailing \r before \n is stripped). Then records can be scanned
-	// directly, reusing one field buffer instead of allocating per row.
-	fast := can_scan_csv_fast(text, cfg.delimiter, cfg.comment)
-	mut fast_scanner := new_fast_csv_scanner(text, cfg.delimiter)
+	// bare carriage returns, scan byte spans directly into typed columns with
+	// zero per-cell string allocations for numeric/bool columns and cached
+	// string interning for string columns.
+	fast, newline_count := scan_csv_fast_eligibility_and_lines(text, cfg.delimiter, cfg.comment)
+	if fast {
+		return from_csv_fast(text, cfg, newline_count)
+	}
+
+	null_tokens := cfg.null_tokens
+	mut reader := csv.new_reader(text, delimiter: cfg.delimiter, comment: cfg.comment)
 	mut col_names := []string{}
 	mut col_count := -1
 	mut raw_cols := [][]string{}
 	mut valid_cols := [][]bool{}
 	mut data_rows := 0
-	mut rec := []string{}
 	for {
-		if fast {
-			if !fast_scanner.next_into(mut rec) {
+		rec := reader.read() or {
+			if err.msg().contains('end of file') {
 				break
 			}
-		} else {
-			slow_rec := reader.read() or {
-				if err.msg().contains('end of file') {
-					break
-				}
-				return error('io.from_csv: ${err.msg()}')
-			}
-			rec = slow_rec.clone()
+			return error('io.from_csv: ${err.msg()}')
 		}
 		if col_count < 0 {
 			col_count = rec.len
@@ -97,8 +88,6 @@ pub fn from_csv(text string, cfg CsvReadConfig) !frame.DataFrame {
 					col_names << 'column_${i}'
 				}
 			}
-			// Pre-size from the input's line count so the hot loop does not
-			// repeatedly grow and copy each column while appending.
 			estimated_rows := text.count('\n') + 1
 			column_cap := if cfg.max_rows > 0 && estimated_rows > cfg.max_rows + 1 {
 				cfg.max_rows + 1
@@ -134,7 +123,754 @@ pub fn from_csv(text string, cfg CsvReadConfig) !frame.DataFrame {
 	for c in 0 .. col_count {
 		result_cols << build_inferred_series(col_names[c], raw_cols[c], valid_cols[c], cfg.infer_types)!
 	}
-	return frame.new(result_cols)
+	return frame.new_owned(result_cols)
+}
+
+enum CsvColKind {
+	unseen
+	col_bool
+	col_i64
+	col_f64
+	col_string
+}
+
+struct CsvNullMatcher {
+	tokens        []string
+	empty_is_null bool
+	len_mask      u64
+	max_len       int
+	first_byte    [256]bool
+}
+
+fn new_csv_null_matcher(tokens []string) CsvNullMatcher {
+	mut empty_is_null := false
+	mut len_mask := u64(0)
+	mut max_len := 0
+	mut first_byte := [256]bool{}
+	for tok in tokens {
+		if tok.len == 0 {
+			empty_is_null = true
+		} else {
+			first_byte[tok[0]] = true
+			if tok.len < 64 {
+				len_mask |= u64(1) << u64(tok.len)
+			}
+			if tok.len > max_len {
+				max_len = tok.len
+			}
+		}
+	}
+	return CsvNullMatcher{
+		tokens:        tokens
+		empty_is_null: empty_is_null
+		len_mask:      len_mask
+		max_len:       max_len
+		first_byte:    first_byte
+	}
+}
+
+@[direct_array_access; inline]
+fn span_eq_str(bytes []u8, start int, tok string) bool {
+	for i in 0 .. tok.len {
+		if bytes[start + i] != tok[i] {
+			return false
+		}
+	}
+	return true
+}
+
+@[direct_array_access; inline]
+fn (m &CsvNullMatcher) is_null_span(bytes []u8, start int, end int) bool {
+	slen := end - start
+	if slen == 0 {
+		return m.empty_is_null
+	}
+	if !m.first_byte[bytes[start]] || slen > m.max_len {
+		return false
+	}
+	if slen < 64 && ((m.len_mask >> u64(slen)) & 1) == 0 {
+		return false
+	}
+	for tok in m.tokens {
+		if tok.len == slen && span_eq_str(bytes, start, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+struct CsvStrCache {
+mut:
+	strs   [256]string
+	hashes [256]u64
+	used   [256]bool
+}
+
+@[direct_array_access; inline]
+fn (mut cache CsvStrCache) intern_span(bytes []u8, text string, start int, end int) string {
+	slen := end - start
+	if slen == 0 {
+		return ''
+	}
+	mut h := u64(0xcbf29ce484222325)
+	for i in start .. end {
+		h ^= u64(bytes[i])
+		h *= u64(0x100000001b3)
+	}
+	slot := int(h & 255)
+	if cache.used[slot] && cache.hashes[slot] == h && cache.strs[slot].len == slen
+		&& span_eq_str(bytes, start, cache.strs[slot]) {
+		return cache.strs[slot]
+	}
+	s := text[start..end]
+	cache.strs[slot] = s
+	cache.hashes[slot] = h
+	cache.used[slot] = true
+	return s
+}
+
+struct CsvColBuf {
+	name string
+mut:
+	kind          CsvColKind
+	has_nulls     bool
+	null_count    int
+	null_bytes    []u8
+	bool_data     []bool
+	i64_data      []i64
+	f64_data      []f64
+	str_data      []string
+	str_cache     CsvStrCache
+	had_large_i64 bool
+}
+
+@[direct_array_access; inline]
+fn (mut col CsvColBuf) mark_null(row int, col_cap int) {
+	if !col.has_nulls {
+		need_cap := if row + 1 > col_cap { row + 1 } else { col_cap }
+		nbytes := (need_cap + 7) / 8
+		col.null_bytes = []u8{len: nbytes}
+		full_bytes := row >> 3
+		for bi in 0 .. full_bytes {
+			col.null_bytes[bi] = u8(0xff)
+		}
+		rem := row & 7
+		if rem > 0 {
+			col.null_bytes[full_bytes] = u8((1 << rem) - 1)
+		}
+		col.has_nulls = true
+	} else {
+		byte_idx := row >> 3
+		if byte_idx >= col.null_bytes.len {
+			mut new_len := col.null_bytes.len * 2
+			if new_len <= byte_idx {
+				new_len = byte_idx + 1
+			}
+			for col.null_bytes.len < new_len {
+				col.null_bytes << u8(0)
+			}
+		}
+	}
+	col.null_count++
+}
+
+@[direct_array_access; inline]
+fn (mut col CsvColBuf) mark_valid_bit(row int) {
+	if !col.has_nulls {
+		return
+	}
+	byte_idx := row >> 3
+	if byte_idx >= col.null_bytes.len {
+		mut new_len := col.null_bytes.len * 2
+		if new_len <= byte_idx {
+			new_len = byte_idx + 1
+		}
+		for col.null_bytes.len < new_len {
+			col.null_bytes << u8(0)
+		}
+	}
+	col.null_bytes[byte_idx] |= u8(1 << (row & 7))
+}
+
+@[direct_array_access; inline]
+fn (col &CsvColBuf) is_valid_at(row int) bool {
+	if !col.has_nulls {
+		return true
+	}
+	return ((col.null_bytes[row >> 3] >> (row & 7)) & 1) == 1
+}
+
+@[direct_array_access; inline]
+fn trim_span(bytes []u8, start int, end int) (int, int) {
+	if start < end && bytes[start] > ` ` && bytes[end - 1] > ` ` {
+		return start, end
+	}
+	mut s := start
+	mut e := end
+	for s < e {
+		b := bytes[s]
+		if b == ` ` || b == `\t` || b == `\n` || b == `\r` || b == `\v` || b == `\f` {
+			s++
+		} else {
+			break
+		}
+	}
+	for e > s {
+		b := bytes[e - 1]
+		if b == ` ` || b == `\t` || b == `\n` || b == `\r` || b == `\v` || b == `\f` {
+			e--
+		} else {
+			break
+		}
+	}
+	return s, e
+}
+
+@[direct_array_access; inline; noalloc]
+fn parse_bool_span(bytes []u8, start int, end int) ?bool {
+	slen := end - start
+	if slen == 4 {
+		b0 := bytes[start]
+		b1 := bytes[start + 1]
+		b2 := bytes[start + 2]
+		b3 := bytes[start + 3]
+		if (b0 == `t` || b0 == `T`) && (b1 == `r` || b1 == `R`) && (b2 == `u` || b2 == `U`)
+			&& (b3 == `e` || b3 == `E`) {
+			return true
+		}
+	} else if slen == 5 {
+		b0 := bytes[start]
+		b1 := bytes[start + 1]
+		b2 := bytes[start + 2]
+		b3 := bytes[start + 3]
+		b4 := bytes[start + 4]
+		if (b0 == `f` || b0 == `F`) && (b1 == `a` || b1 == `A`) && (b2 == `l` || b2 == `L`)
+			&& (b3 == `s` || b3 == `S`) && (b4 == `e` || b4 == `E`) {
+			return false
+		}
+	}
+	return none
+}
+
+@[direct_array_access; inline]
+fn parse_i64_span(bytes []u8, text string, start int, end int) ?i64 {
+	if start >= end {
+		return none
+	}
+	mut i := start
+	neg := bytes[i] == `-`
+	if neg || bytes[i] == `+` {
+		i++
+	}
+	if i >= end {
+		return none
+	}
+	mut digits := 0
+	mut v := i64(0)
+	for ; i < end; i++ {
+		c := bytes[i]
+		if c < `0` || c > `9` {
+			return none
+		}
+		digits++
+		if digits <= 18 {
+			v = v * 10 + i64(c - `0`)
+		}
+	}
+	if digits <= 18 {
+		return if neg { -v } else { v }
+	}
+	// 19+ digits: delegate to strconv for exact i64 boundary checks.
+	return strconv.parse_int(text[start..end], 10, 64) or { return none }
+}
+
+@[direct_array_access; inline]
+fn parse_f64_span(bytes []u8, text string, start int, end int) ?f64 {
+	if start >= end {
+		return none
+	}
+	first := bytes[start]
+	if !((first >= `0` && first <= `9`) || first == `-` || first == `+` || first == `.`) {
+		if first == `n` || first == `N` || first == `i` || first == `I` {
+			return strconv.atof64(text[start..end]) or { return none }
+		}
+		return none
+	}
+	mut i := start
+	neg := first == `-`
+	if neg || first == `+` {
+		i++
+	}
+	mut mant := u64(0)
+	mut frac := 0
+	mut any := false
+	mut overflow := false
+	for i < end && bytes[i] >= `0` && bytes[i] <= `9` {
+		mant = mant * 10 + u64(bytes[i] - `0`)
+		i++
+		any = true
+		if mant > 9_007_199_254_740_992 {
+			overflow = true
+			break
+		}
+	}
+	if !overflow && i < end && bytes[i] == `.` {
+		i++
+		for i < end && bytes[i] >= `0` && bytes[i] <= `9` {
+			mant = mant * 10 + u64(bytes[i] - `0`)
+			frac++
+			i++
+			any = true
+			if mant > 9_007_199_254_740_992 {
+				overflow = true
+				break
+			}
+		}
+	}
+	if !overflow && any && i == end && frac <= 22 {
+		mut v := f64(mant)
+		if frac > 0 {
+			v = v / f64_pow10[frac]
+		}
+		return if neg { -v } else { v }
+	}
+	if !overflow && !any && i < end {
+		b := bytes[i]
+		if b != `n` && b != `N` && b != `i` && b != `I` {
+			return none
+		}
+	}
+	if !overflow && any && i < end {
+		b := bytes[i]
+		if b != `e` && b != `E` {
+			return none
+		}
+	}
+	return strconv.atof64(text[start..end]) or { return none }
+}
+
+@[direct_array_access]
+fn backfill_col_to_string(mut col CsvColBuf, target_col int, data_start int, rows_so_far int, bytes []u8, text string, delim u8, col_cap int) {
+	alloc_len := if rows_so_far + 1 > col_cap { rows_so_far + 1 } else { col_cap }
+	mut strs := []string{len: alloc_len}
+	n := bytes.len
+	mut pos := data_start
+	mut r := 0
+	for r < rows_so_far && pos < n {
+		if bytes[pos] == `\n` {
+			pos++
+			continue
+		}
+		if bytes[pos] == `\r` && pos + 1 < n && bytes[pos + 1] == `\n` {
+			pos += 2
+			continue
+		}
+		mut c := 0
+		mut line_done := false
+		mut fs := pos
+		mut fe := pos
+		for c <= target_col {
+			fs = pos
+			fe = pos
+			if !line_done {
+				mut p := pos
+				for p < n {
+					b := bytes[p]
+					if b == delim {
+						fe = p
+						pos = p + 1
+						break
+					}
+					if b == `\n` {
+						fe = if p > fs && bytes[p - 1] == `\r` { p - 1 } else { p }
+						pos = p + 1
+						line_done = true
+						break
+					}
+					p++
+				}
+				if p == n {
+					fe = if p > fs && bytes[p - 1] == `\r` { p - 1 } else { p }
+					pos = n
+					line_done = true
+				}
+			}
+			c++
+		}
+		if !line_done {
+			pos = find_byte_simd_bytes(bytes, pos, n, `\n`)
+			if pos < n {
+				pos++
+			}
+		}
+		if col.is_valid_at(r) {
+			strs[r] = col.str_cache.intern_span(bytes, text, fs, fe)
+		}
+		r++
+	}
+	col.bool_data = []bool{}
+	col.i64_data = []i64{}
+	col.f64_data = []f64{}
+	col.str_data = strs
+	col.kind = .col_string
+}
+
+@[direct_array_access]
+fn promote_i64_to_f64(mut col CsvColBuf, target_col int, data_start int, rows_so_far int, bytes []u8, text string, delim u8, col_cap int) bool {
+	alloc_len := if rows_so_far + 1 > col_cap { rows_so_far + 1 } else { col_cap }
+	mut fvals := []f64{len: alloc_len}
+	if !col.had_large_i64 {
+		for j in 0 .. rows_so_far {
+			fvals[j] = f64(col.i64_data[j])
+		}
+		col.i64_data = []i64{}
+		col.f64_data = fvals
+		col.kind = .col_f64
+		return true
+	}
+	// Re-parse rows whose i64 magnitude exceeds 2^53 so IEEE rounding matches strconv.atof64.
+	n := bytes.len
+	mut pos := data_start
+	mut r := 0
+	for r < rows_so_far && pos < n {
+		if bytes[pos] == `\n` {
+			pos++
+			continue
+		}
+		if bytes[pos] == `\r` && pos + 1 < n && bytes[pos + 1] == `\n` {
+			pos += 2
+			continue
+		}
+		mut c := 0
+		mut line_done := false
+		mut fs := pos
+		mut fe := pos
+		for c <= target_col {
+			fs = pos
+			fe = pos
+			if !line_done {
+				mut p := pos
+				for p < n {
+					b := bytes[p]
+					if b == delim {
+						fe = p
+						pos = p + 1
+						break
+					}
+					if b == `\n` {
+						fe = if p > fs && bytes[p - 1] == `\r` { p - 1 } else { p }
+						pos = p + 1
+						line_done = true
+						break
+					}
+					p++
+				}
+				if p == n {
+					fe = if p > fs && bytes[p - 1] == `\r` { p - 1 } else { p }
+					pos = n
+					line_done = true
+				}
+			}
+			c++
+		}
+		if !line_done {
+			pos = find_byte_simd_bytes(bytes, pos, n, `\n`)
+			if pos < n {
+				pos++
+			}
+		}
+		if col.is_valid_at(r) {
+			iv := col.i64_data[r]
+			if iv >= -9_007_199_254_740_992 && iv <= 9_007_199_254_740_992 {
+				fvals[r] = f64(iv)
+			} else {
+				ts, te := trim_span(bytes, fs, fe)
+				if fv := parse_f64_span(bytes, text, ts, te) {
+					fvals[r] = fv
+				} else {
+					return false
+				}
+			}
+		}
+		r++
+	}
+	col.i64_data = []i64{}
+	col.f64_data = fvals
+	col.kind = .col_f64
+	return true
+}
+
+@[direct_array_access]
+fn from_csv_fast(text string, cfg CsvReadConfig, newline_count int) !frame.DataFrame {
+	bytes := unsafe { text.str.vbytes(text.len) }
+	n := bytes.len
+	delim := cfg.delimiter
+	null_matcher := new_csv_null_matcher(cfg.null_tokens)
+
+	// Locate first non-empty line for header / column count discovery.
+	mut pos := 0
+	for pos < n {
+		if bytes[pos] == `\n` {
+			pos++
+			continue
+		}
+		if bytes[pos] == `\r` && pos + 1 < n && bytes[pos + 1] == `\n` {
+			pos += 2
+			continue
+		}
+		break
+	}
+	if pos >= n {
+		return error('io.from_csv: CSV input has no records')
+	}
+
+	first_line_start := pos
+	first_nl := find_byte_simd_bytes(bytes, first_line_start, n, `\n`)
+	first_line_end := if first_nl > first_line_start && bytes[first_nl - 1] == `\r` {
+		first_nl - 1
+	} else {
+		first_nl
+	}
+	mut col_names := []string{}
+	mut fpos := first_line_start
+	mut hidx := 0
+	for fpos <= first_line_end {
+		sep := find_byte_simd_bytes(bytes, fpos, first_line_end, delim)
+		if cfg.has_header {
+			ts, te := trim_span(bytes, fpos, sep)
+			col_names << if te > ts { text[ts..te] } else { 'column_${hidx}' }
+		} else {
+			col_names << 'column_${hidx}'
+		}
+		hidx++
+		if sep == first_line_end {
+			break
+		}
+		fpos = sep + 1
+	}
+	col_count := col_names.len
+	if col_count == 0 {
+		return error('io.from_csv: CSV header has zero columns')
+	}
+
+	data_start := if cfg.has_header {
+		if first_nl < n { first_nl + 1 } else { n }
+	} else {
+		first_line_start
+	}
+
+	estimated_rows := newline_count + 1
+	col_cap := if cfg.max_rows > 0 && estimated_rows > cfg.max_rows + 1 {
+		cfg.max_rows + 1
+	} else {
+		estimated_rows
+	}
+
+	mut cols := []CsvColBuf{cap: col_count}
+	for c in 0 .. col_count {
+		mut buf := CsvColBuf{
+			name: col_names[c]
+			kind: if cfg.infer_types { CsvColKind.unseen } else { CsvColKind.col_string }
+		}
+		if !cfg.infer_types {
+			buf.str_data = []string{len: col_cap}
+		}
+		cols << buf
+	}
+
+	max_rows := cfg.max_rows
+	mut data_rows := 0
+	pos = data_start
+	for pos < n {
+		if bytes[pos] == `\n` {
+			pos++
+			continue
+		}
+		if bytes[pos] == `\r` && pos + 1 < n && bytes[pos + 1] == `\n` {
+			pos += 2
+			continue
+		}
+		if max_rows > 0 && data_rows >= max_rows {
+			return error('io.from_csv: row count exceeds max_rows (${max_rows})')
+		}
+		row := data_rows
+		mut col_idx := 0
+		mut line_done := false
+		for col_idx < col_count {
+			mut fs := pos
+			mut fe := pos
+			if !line_done {
+				mut p := pos
+				for p < n {
+					b := bytes[p]
+					if b == delim {
+						fe = p
+						pos = p + 1
+						break
+					}
+					if b == `\n` {
+						fe = if p > fs && bytes[p - 1] == `\r` { p - 1 } else { p }
+						pos = p + 1
+						line_done = true
+						break
+					}
+					p++
+				}
+				if p == n {
+					fe = if p > fs && bytes[p - 1] == `\r` { p - 1 } else { p }
+					pos = n
+					line_done = true
+				}
+			}
+
+			mut col := unsafe { &cols[col_idx] }
+			if null_matcher.is_null_span(bytes, fs, fe) {
+				col.mark_null(row, col_cap)
+				col_idx++
+				continue
+			}
+			col.mark_valid_bit(row)
+
+			match col.kind {
+				.col_i64 {
+					ts, te := trim_span(bytes, fs, fe)
+					if iv := parse_i64_span(bytes, text, ts, te) {
+						col.i64_data[row] = iv
+						if iv < -9_007_199_254_740_992 || iv > 9_007_199_254_740_992 {
+							col.had_large_i64 = true
+						}
+					} else if fv := parse_f64_span(bytes, text, ts, te) {
+						if promote_i64_to_f64(mut col, col_idx, data_start, row, bytes,
+							text, delim, col_cap)
+						{
+							col.f64_data[row] = fv
+						} else {
+							backfill_col_to_string(mut col, col_idx, data_start, row,
+								bytes, text, delim, col_cap)
+							col.str_data[row] = col.str_cache.intern_span(bytes, text,
+								fs, fe)
+						}
+					} else {
+						backfill_col_to_string(mut col, col_idx, data_start, row, bytes,
+							text, delim, col_cap)
+						col.str_data[row] = col.str_cache.intern_span(bytes, text, fs,
+							fe)
+					}
+				}
+				.col_f64 {
+					ts, te := trim_span(bytes, fs, fe)
+					if fv := parse_f64_span(bytes, text, ts, te) {
+						col.f64_data[row] = fv
+					} else {
+						backfill_col_to_string(mut col, col_idx, data_start, row, bytes,
+							text, delim, col_cap)
+						col.str_data[row] = col.str_cache.intern_span(bytes, text, fs,
+							fe)
+					}
+				}
+				.col_bool {
+					ts, te := trim_span(bytes, fs, fe)
+					if bv := parse_bool_span(bytes, ts, te) {
+						col.bool_data[row] = bv
+					} else {
+						backfill_col_to_string(mut col, col_idx, data_start, row, bytes,
+							text, delim, col_cap)
+						col.str_data[row] = col.str_cache.intern_span(bytes, text, fs,
+							fe)
+					}
+				}
+				.col_string {
+					col.str_data[row] = col.str_cache.intern_span(bytes, text, fs, fe)
+				}
+				.unseen {
+					ts, te := trim_span(bytes, fs, fe)
+					if bv := parse_bool_span(bytes, ts, te) {
+						col.bool_data = []bool{len: col_cap}
+						col.bool_data[row] = bv
+						col.kind = .col_bool
+					} else if iv := parse_i64_span(bytes, text, ts, te) {
+						col.i64_data = []i64{len: col_cap}
+						col.i64_data[row] = iv
+						if iv < -9_007_199_254_740_992 || iv > 9_007_199_254_740_992 {
+							col.had_large_i64 = true
+						}
+						col.kind = .col_i64
+					} else if fv := parse_f64_span(bytes, text, ts, te) {
+						col.f64_data = []f64{len: col_cap}
+						col.f64_data[row] = fv
+						col.kind = .col_f64
+					} else {
+						col.str_data = []string{len: col_cap}
+						col.str_data[row] = col.str_cache.intern_span(bytes, text, fs,
+							fe)
+						col.kind = .col_string
+					}
+				}
+			}
+			col_idx++
+		}
+		if !line_done {
+			pos = find_byte_simd_bytes(bytes, pos, n, `\n`)
+			if pos < n {
+				pos++
+			}
+		}
+		data_rows++
+	}
+
+	mut result_cols := []series.Series{cap: col_count}
+	for c in 0 .. col_count {
+		col := cols[c]
+		validity := if col.has_nulls {
+			series.ValidityBitmap.from_packed_owned(col.null_bytes, data_rows, col.null_count)!
+		} else {
+			series.ValidityBitmap.all_valid(data_rows)!
+		}
+		match col.kind {
+			.col_bool {
+				result_cols << series.new_from_parts_owned(col.name, .bool, validity,
+					[]f64{}, []i64{}, []string{}, col.bool_data[..data_rows])!
+			}
+			.col_i64 {
+				result_cols << series.new_from_parts_owned(col.name, .i64, validity, []f64{},
+					col.i64_data[..data_rows], []string{}, []bool{})!
+			}
+			.col_f64 {
+				result_cols << series.new_from_parts_owned(col.name, .f64, validity, col.f64_data[..data_rows],
+					[]i64{}, []string{}, []bool{})!
+			}
+			.col_string {
+				result_cols << series.new_from_parts_owned(col.name, .string, validity,
+					[]f64{}, []i64{}, col.str_data[..data_rows], []bool{})!
+			}
+			.unseen {
+				result_cols << series.new_from_parts_owned(col.name, .string, validity,
+					[]f64{}, []i64{}, []string{len: data_rows}, []bool{})!
+			}
+		}
+	}
+	return frame.new_owned(result_cols)
+}
+
+// find_byte_simd_bytes scans `bytes[start..limit]` for `target` 16 bytes at a
+// time using `simd.load_u8x16_at` + `Mask8x16.bitmask()`.
+@[direct_array_access; inline]
+fn find_byte_simd_bytes(bytes []u8, start int, limit int, target u8) int {
+	v_target := simd.splat_u8x16(target)
+	mut i := start
+	for ; i + 16 <= limit; i += 16 {
+		chunk := simd.load_u8x16_at(bytes, i)
+		bm := chunk.eq(v_target).bitmask()
+		if bm != 0 {
+			return i + bits.trailing_zeros_16(bm)
+		}
+	}
+	for ; i < limit; i++ {
+		if bytes[i] == target {
+			return i
+		}
+	}
+	return limit
 }
 
 // find_byte_simd scans `text[start..limit]` for `target` 16 bytes at a time
@@ -142,23 +878,75 @@ pub fn from_csv(text string, cfg CsvReadConfig) !frame.DataFrame {
 // or `limit` if absent.
 @[direct_array_access]
 fn find_byte_simd(text string, start int, limit int, target u8) int {
-	v_target := simd.splat_u8x16(target)
-	mut i := start
-	for ; i + 16 <= limit; i += 16 {
-		chunk := simd.from_array_u8x16([text[i], text[i + 1], text[i + 2], text[i + 3], text[i + 4],
-			text[i + 5], text[i + 6], text[i + 7], text[i + 8], text[i + 9], text[i + 10],
-			text[i + 11], text[i + 12], text[i + 13], text[i + 14], text[i + 15]]!)
-		bm := chunk.eq(v_target).bitmask()
-		if bm != 0 {
-			return i + bits.trailing_zeros_16(bm)
+	bytes := unsafe { text.str.vbytes(text.len) }
+	return find_byte_simd_bytes(bytes, start, limit, target)
+}
+
+// scan_csv_fast_eligibility_and_lines validates fast-path eligibility and counts
+// `\n` bytes in a single SIMD pass over `text`.
+@[direct_array_access]
+fn scan_csv_fast_eligibility_and_lines(text string, delimiter u8, comment u8) (bool, int) {
+	if delimiter == 0 || delimiter == `"` || delimiter == `\r` || delimiter == `\n`
+		|| delimiter == comment {
+		return false, 0
+	}
+	bytes := unsafe { text.str.vbytes(text.len) }
+	v_quote64 := simd.splat_u8x64(`"`)
+	v_comment64 := simd.splat_u8x64(comment)
+	v_cr64 := simd.splat_u8x64(`\r`)
+	v_nl64 := simd.splat_u8x64(`\n`)
+	mut nl_count := 0
+	mut i := 0
+	for ; i + 64 <= bytes.len; i += 64 {
+		chunk := simd.load_u8x64_at(bytes, i)
+		if chunk.eq(v_quote64).or(chunk.eq(v_comment64)).bitmask() != 0 {
+			return false, 0
+		}
+		nl_mask := chunk.eq(v_nl64).bitmask()
+		nl_count += bits.ones_count_64(nl_mask)
+		mut cr_mask := chunk.eq(v_cr64).bitmask()
+		for cr_mask != 0 {
+			tz := bits.trailing_zeros_64(cr_mask)
+			pos := i + tz
+			if pos + 1 >= bytes.len || bytes[pos + 1] != `\n` {
+				return false, 0
+			}
+			cr_mask &= cr_mask - 1
 		}
 	}
-	for ; i < limit; i++ {
-		if text[i] == target {
-			return i
+	v_quote := simd.splat_u8x16(`"`)
+	v_comment := simd.splat_u8x16(comment)
+	v_cr := simd.splat_u8x16(`\r`)
+	v_nl := simd.splat_u8x16(`\n`)
+	for ; i + 16 <= bytes.len; i += 16 {
+		chunk := simd.load_u8x16_at(bytes, i)
+		if chunk.eq(v_quote).or(chunk.eq(v_comment)).any() {
+			return false, 0
+		}
+		nl_mask := chunk.eq(v_nl).bitmask()
+		nl_count += bits.ones_count_16(nl_mask)
+		mut cr_mask := chunk.eq(v_cr).bitmask()
+		for cr_mask != 0 {
+			tz := bits.trailing_zeros_16(cr_mask)
+			pos := i + tz
+			if pos + 1 >= bytes.len || bytes[pos + 1] != `\n` {
+				return false, 0
+			}
+			cr_mask &= cr_mask - 1
 		}
 	}
-	return limit
+	for ; i < bytes.len; i++ {
+		b := bytes[i]
+		if b == `"` || b == comment {
+			return false, 0
+		}
+		if b == `\n` {
+			nl_count++
+		} else if b == `\r` && (i + 1 >= bytes.len || bytes[i + 1] != `\n`) {
+			return false, 0
+		}
+	}
+	return true, nl_count
 }
 
 // can_scan_csv_fast reports whether `text` can be tokenized by the plain line
@@ -167,41 +955,8 @@ fn find_byte_simd(text string, start int, limit int, target u8) int {
 // byte, and no carriage return outside a CRLF pair.
 @[direct_array_access]
 fn can_scan_csv_fast(text string, delimiter u8, comment u8) bool {
-	if delimiter == 0 || delimiter == `"` || delimiter == `\r` || delimiter == `\n`
-		|| delimiter == comment {
-		return false
-	}
-	v_quote := simd.splat_u8x16(`"`)
-	v_comment := simd.splat_u8x16(comment)
-	v_cr := simd.splat_u8x16(`\r`)
-	mut i := 0
-	for ; i + 16 <= text.len; i += 16 {
-		chunk := simd.from_array_u8x16([text[i], text[i + 1], text[i + 2], text[i + 3], text[i + 4],
-			text[i + 5], text[i + 6], text[i + 7], text[i + 8], text[i + 9], text[i + 10],
-			text[i + 11], text[i + 12], text[i + 13], text[i + 14], text[i + 15]]!)
-		if chunk.eq(v_quote).or(chunk.eq(v_comment)).any() {
-			return false
-		}
-		mut cr_mask := chunk.eq(v_cr).bitmask()
-		for cr_mask != 0 {
-			tz := bits.trailing_zeros_16(cr_mask)
-			pos := i + tz
-			if pos + 1 >= text.len || text[pos + 1] != `\n` {
-				return false
-			}
-			cr_mask &= cr_mask - 1
-		}
-	}
-	for ; i < text.len; i++ {
-		b := text[i]
-		if b == `"` || b == comment {
-			return false
-		}
-		if b == `\r` && (i + 1 >= text.len || text[i + 1] != `\n`) {
-			return false
-		}
-	}
-	return true
+	ok, _ := scan_csv_fast_eligibility_and_lines(text, delimiter, comment)
+	return ok
 }
 
 // FastCsvScanner tokenizes plain CSV text (see can_scan_csv_fast) line by line,

@@ -273,3 +273,103 @@ fn test_dataframe_error_paths() {
 	_ = bad
 	assert false
 }
+
+fn test_dataframe_group_by_rehash_null_keys_and_masked() {
+	// High-cardinality string & i64 keys (> 64 distinct values) exercise table rehashing.
+	n := 200
+	mut skeys := []string{cap: n}
+	mut ikeys := []i64{cap: n}
+	mut vals := []f64{cap: n}
+	mut mask := []bool{cap: n}
+	for i in 0 .. n {
+		g := i % 80
+		skeys << 'grp_${g}'
+		ikeys << i64(g)
+		vals << f64(i)
+		mask << ((i & 1) == 0)
+	}
+	df := new([
+		series.new_string('sk', skeys),
+		series.new_i64('ik', ikeys),
+		series.new_f64('v', vals),
+	])!
+	g_str := df.group_by(['sk'], [
+		AggSpec{
+			column: 'v'
+			op:     .sum
+		},
+		AggSpec{
+			column: 'v'
+			op:     .count
+		},
+	])!
+	assert g_str.height() == 80
+	g_i64 := df.group_by(['ik'], [
+		AggSpec{
+			column: 'v'
+			op:     .sum
+		},
+		AggSpec{
+			column: 'v'
+			op:     .mean
+		},
+	])!
+	assert g_i64.height() == 80
+	assert math.abs(g_str.column('v_sum')!.get_f64(0)! - g_i64.column('v_sum')!.get_f64(0)!) < 1e-9
+
+	// group_by_masked must match filter_mask + group_by exactly.
+	masked_gb := df.group_by_masked(['sk'], [
+		AggSpec{
+			column: 'v'
+			op:     .sum
+		},
+		AggSpec{
+			column: 'v'
+			op:     .count
+		},
+	], mask)!
+	eager_gb := df.filter_mask(mask)!.group_by(['sk'], [
+		AggSpec{
+			column: 'v'
+			op:     .sum
+		},
+		AggSpec{
+			column: 'v'
+			op:     .count
+		},
+	])!
+	assert masked_gb.height() == eager_gb.height()
+	for r in 0 .. masked_gb.height() {
+		assert masked_gb.column('sk')!.get_string(r)! == eager_gb.column('sk')!.get_string(r)!
+		assert masked_gb.column('v_count')!.get_i64(r)! == eager_gb.column('v_count')!.get_i64(r)!
+		assert math.abs(masked_gb.column('v_sum')!.get_f64(r)! - eager_gb.column('v_sum')!.get_f64(r)!) < 1e-9
+	}
+
+	// Null key group + all-null value group + empty mask.
+	df_nulls := new([
+		series.new_string_nullable('k', ['a', '', 'a', 'b'], [true, false, true, true])!,
+		series.new_f64_nullable('x', [10.0, 5.0, 20.0, 0.0], [true, true, true, false])!,
+	])!
+	gn := df_nulls.group_by(['k'], [
+		AggSpec{
+			column: 'x'
+			op:     .sum
+		},
+		AggSpec{
+			column: 'x'
+			op:     .count
+		},
+	])!
+	assert gn.height() == 3
+	assert gn.column('k')!.is_null(1) && math.abs(gn.column('x_sum')!.get_f64(1)! - 5.0) < 1e-12
+	assert gn.column('k')!.get_string(2)! == 'b' && gn.column('x_count')!.get_i64(2)! == 0
+	assert gn.column('x_sum')!.is_null(2)
+
+	empty_gb := df_nulls.group_by_masked(['k'], [
+		AggSpec{
+			column: 'x'
+			op:     .sum
+		},
+	], [false, false, false, false])!
+	assert empty_gb.height() == 0
+}

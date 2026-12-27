@@ -112,3 +112,28 @@ fn test_series_cast_slice_take_sort() {
 	assert f.get_f64(0)! == 1.0
 	assert f.get_f64(1)! == 0.0
 }
+
+fn test_validity_bitmap_from_packed_owned_and_series_owned() {
+	all_ok := ValidityBitmap.from_packed_owned([]u8{}, 10, 0)!
+	assert !all_ok.has_nulls() && all_ok.null_count() == 0 && all_ok.is_valid(9)
+
+	// 10 elements: bit 0..9 with bits 1 and 8 clear (0b11111101 = 0xfd, 0b00000010 = 0x02).
+	packed := ValidityBitmap.from_packed_owned([u8(0xfd), u8(0x02)], 10, 2)!
+	assert packed.has_nulls() && packed.null_count() == 2
+	assert packed.is_valid(0) && packed.is_null(1) && packed.is_valid(7)
+	assert packed.is_null(8) && packed.is_valid(9)
+
+	s := new_from_parts_owned('x', .i64, packed, []f64{}, [i64(0), 1, 2, 3, 4, 5, 6, 7, 8, 9],
+		[]string{}, []bool{})!
+	assert s.len() == 10 && s.null_count() == 2 && s.get_i64(9)! == 9 && s.is_null(1)
+
+	if _ := ValidityBitmap.from_packed_owned([]u8{}, -1, 0) {
+		assert false, 'negative len must fail'
+	}
+	if _ := ValidityBitmap.from_packed_owned([u8(0)], 10, 1) {
+		assert false, 'short packed buffer must fail'
+	}
+	if _ := new_from_parts_owned('bad', .f64, all_ok, [1.0], []i64{}, []string{}, []bool{}) {
+		assert false, 'mismatched length must fail'
+	}
+}
