@@ -1180,7 +1180,7 @@ fn encode_pq_file_metadata(df frame.DataFrame, col_metas []PqColumnMeta, col_off
 	w.write_struct_end()
 
 	// Field 6: created_by
-	w.write_string_field(6, 'vdl-0.1.0')
+	w.write_string_field(6, 'vdl-0.2.0')
 	w.write_struct_end()
 	return w.buf
 }
