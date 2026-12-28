@@ -5,6 +5,32 @@ All notable changes to `vlang-science/vdl` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-28
+
+### Added
+- `io/`: Promoted `vdl.io` as the primary codec package (`vdl.io.codecs` kept as compatibility
+  shim), added multi-page Parquet column chunk reading, `INT32`/`FLOAT`/`INT96`/FLBA,
+  `BYTE_STREAM_SPLIT` and `DELTA` encodings, Data Page V2, and `GZIP`/`LZ4_RAW`/legacy `LZ4`
+  codecs with bounded decompression and PyArrow golden interop fixtures.
+- `frame/` & `series/`: Added `Series.quantile`, `DataFrame.top_k`/`bottom_k`, `median` and
+  sample `std` aggregations, full outer joins, and `DataFrame.linear_regression` delegating to
+  `vsl.fit`.
+- `lazy/`: Added arithmetic expressions, `with_columns` derived columns, and `cast` expressions
+  with typed `eval_series`.
+- Benchmarks & tooling: Added 1e6-row cross-engine benchmark vs pandas/Polars/DuckDB and
+  migrated tooling scripts to V (`.vsh`).
+
+### Changed
+- Upgraded toolchain to V `0.5.3` master, adopting `vlib/simd`, `intern`, and `x.sketches`.
+
+### Performance
+- Accelerated CSV scanning and type inference via single-pass fused byte-span parsing, fast
+  decimal parsing, SIMD fast-path scanning, and zero-clone owned constructors.
+- Accelerated lazy `filter` + `group_by` with open-addressing group tables, masked aggregation,
+  and fused `Scan -> Aggregate` execution.
+- Accelerated `VectorTable` cosine/L2 top-k search using contiguous row-major embeddings and
+  4-row blocked kernels with a fixed-size top-k heap.
+
 ## [0.1.0] - 2026-12-11
 
 ### Added
