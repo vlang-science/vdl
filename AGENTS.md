@@ -8,7 +8,7 @@ on `vlang-science/vdl`. Read it together with [`docs/ARCHITECTURE.md`](docs/ARCH
 
 ## 1. Purpose and Ecosystem Boundary
 
-`vdl` (`v.mod`: `name: 'vdl'`, `version: '0.2.0'`, `dependencies: ['vsl@v0.2.0-beta.7']`) is the
+`vdl` (`v.mod`: `name: 'vdl'`, `version: '0.3.0'`, `dependencies: ['vsl@v0.2.0-beta.7']`) is the
 **V Data Library** in the Vlang Science stack.
 
 - `vdl` depends on `vsl` (`vsl.la`, `vsl.stats`) and V `0.5.3` `vlib` (`encoding.csv`,
