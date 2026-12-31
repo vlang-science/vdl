@@ -5,6 +5,24 @@ All notable changes to `vlang-science/vdl` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-31
+
+### Added
+- `series/fast_ops.v`: Added `clip(lower, upper)`, `cum_sum()`, and O(n)
+  sliding-window `rolling_mean(window)` with dense `f64` fast paths and
+  nullable fallback (#44).
+- `frame/ergonomics.v`: Added `describe()` returning `count`, `mean`, `std`,
+  `min`, and `max` per numeric column, plus vectorized SIMD filter helpers
+  `filter_gt_f64`, `filter_ge_f64`, `filter_lt_f64`, and `filter_le_f64` (#44).
+- Added unit tests in `series/fast_ops_test.v` and `frame/ergonomics_test.v`
+  with full public doc coverage (#44).
+
+### Performance
+- `series/series.v`: Eliminated copies on dense non-null `f64` columns in
+  `sum()`, `mean()`, `min()`, `max()`, `std()`, and `summarize()`, with 4-wide
+  unrolled `mean()` and single-pass `min()`/`max()` preserving non-finite error
+  semantics (#44).
+
 ## [0.2.0] - 2026-12-28
 
 ### Added
