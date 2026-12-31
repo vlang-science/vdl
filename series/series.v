@@ -738,8 +738,15 @@ pub fn (s Series) count() int {
 	return s.len - s.null_count()
 }
 
-// sum computes the Neumaier-compensated sum of valid numeric values using `vsl.la.vector_sum_accurate`.
+// sum computes the Neumaier-compensated sum of valid numeric values using
+// `vsl.la.vector_sum_accurate`, avoiding a copy for dense `f64` columns.
 pub fn (s Series) sum() !f64 {
+	if s.dtype == .f64 && !s.has_nulls() {
+		if s.len == 0 {
+			return error('series `${s.name}`: cannot compute sum on zero valid numeric elements')
+		}
+		return la.vector_sum_accurate(s.f64_data)
+	}
 	vals := s.non_null_f64s()!
 	if vals.len == 0 {
 		return error('series `${s.name}`: cannot compute sum on zero valid numeric elements')
@@ -747,20 +754,96 @@ pub fn (s Series) sum() !f64 {
 	return la.vector_sum_accurate(vals)
 }
 
-// mean computes the arithmetic mean of valid numeric values using `vsl.stats`.
+// mean computes the arithmetic mean of valid numeric values using a zero-alloc
+// 4-wide unrolled fast path for dense finite `f64` columns and falling back to
+// `vsl.stats` otherwise.
+@[direct_array_access]
 pub fn (s Series) mean() !f64 {
+	if s.dtype == .f64 && !s.has_nulls() {
+		n := s.f64_data.len
+		if n == 0 {
+			return error('series `${s.name}`: cannot summarize zero valid numeric elements')
+		}
+		data := s.f64_data
+		mut s0 := 0.0
+		mut s1 := 0.0
+		mut s2 := 0.0
+		mut s3 := 0.0
+		mut i := 0
+		for ; i + 4 <= n; i += 4 {
+			s0 += data[i]
+			s1 += data[i + 1]
+			s2 += data[i + 2]
+			s3 += data[i + 3]
+		}
+		mut total := (s0 + s1) + (s2 + s3)
+		for ; i < n; i++ {
+			total += data[i]
+		}
+		if math.is_finite(total) {
+			return total / f64(n)
+		}
+	}
 	summary := s.summarize(0)!
 	return summary.mean
 }
 
-// min returns the minimum valid numeric value using `vsl.stats`.
+// min returns the minimum valid numeric value using a zero-alloc single pass
+// for dense finite `f64` columns and falling back to `vsl.stats` otherwise.
+@[direct_array_access]
 pub fn (s Series) min() !f64 {
+	if s.dtype == .f64 && !s.has_nulls() {
+		n := s.f64_data.len
+		if n == 0 {
+			return error('series `${s.name}`: cannot summarize zero valid numeric elements')
+		}
+		data := s.f64_data
+		mut m := data[0]
+		mut non_finite := !math.is_finite(m)
+		for i := 1; i < n; i++ {
+			v := data[i]
+			if !math.is_finite(v) {
+				non_finite = true
+				break
+			}
+			if v < m {
+				m = v
+			}
+		}
+		if !non_finite {
+			return m
+		}
+	}
 	summary := s.summarize(0)!
 	return summary.min
 }
 
-// max returns the maximum valid numeric value using `vsl.stats`.
+// max returns the maximum valid numeric value using a zero-alloc single pass
+// for dense finite `f64` columns and falling back to `vsl.stats` otherwise.
+@[direct_array_access]
 pub fn (s Series) max() !f64 {
+	if s.dtype == .f64 && !s.has_nulls() {
+		n := s.f64_data.len
+		if n == 0 {
+			return error('series `${s.name}`: cannot summarize zero valid numeric elements')
+		}
+		data := s.f64_data
+		mut m := data[0]
+		mut non_finite := !math.is_finite(m)
+		for i := 1; i < n; i++ {
+			v := data[i]
+			if !math.is_finite(v) {
+				non_finite = true
+				break
+			}
+			if v > m {
+				m = v
+			}
+		}
+		if !non_finite {
+			return m
+		}
+	}
 	summary := s.summarize(0)!
 	return summary.max
 }
@@ -785,8 +868,16 @@ pub fn (s Series) median() !f64 {
 }
 
 // std returns the sample standard deviation (ddof=1, the pandas/Polars
-// default) of valid numeric values using `vsl.stats`.
+// default) of valid numeric values using `vsl.stats`, avoiding a copy for
+// dense `f64` columns.
 pub fn (s Series) std() !f64 {
+	if s.dtype == .f64 && !s.has_nulls() {
+		if s.f64_data.len < 2 {
+			return error('series `${s.name}`: cannot compute sample std on fewer than two valid numeric elements')
+		}
+		summary := stats.summarize_with_policy(s.f64_data, 1, .reject)!
+		return summary.stddev
+	}
 	vals := s.non_null_f64s()!
 	if vals.len < 2 {
 		return error('series `${s.name}`: cannot compute sample std on fewer than two valid numeric elements')
@@ -795,8 +886,15 @@ pub fn (s Series) std() !f64 {
 	return summary.stddev
 }
 
-// summarize computes descriptive statistics over valid numeric values via `vsl.stats.summarize_with_policy`.
+// summarize computes descriptive statistics over valid numeric values via
+// `vsl.stats.summarize_with_policy`, avoiding a copy for dense `f64` columns.
 pub fn (s Series) summarize(ddof int) !stats.Summary {
+	if s.dtype == .f64 && !s.has_nulls() {
+		if s.f64_data.len == 0 {
+			return error('series `${s.name}`: cannot summarize zero valid numeric elements')
+		}
+		return stats.summarize_with_policy(s.f64_data, ddof, .reject)
+	}
 	vals := s.non_null_f64s()!
 	if vals.len == 0 {
 		return error('series `${s.name}`: cannot summarize zero valid numeric elements')
