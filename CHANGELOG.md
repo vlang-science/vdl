@@ -5,6 +5,16 @@ All notable changes to `vlang-science/vdl` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2027-01-02
+
+### Added
+- `lazy/arena_scratch.c.v`: Adopted V stdlib `vlib/arena` via `lazy.QueryScratch`
+  (`eval_batch`, `temp_scope`, `reset`, `used`, `capacity`, `owns`, `free`) for
+  bounded-memory lazy query batch evaluation (#50).
+
+### Chore
+- Updated `vlang/setup-v` CI workflow pin to `b3b98e3` (#48).
+
 ## [0.3.0] - 2026-12-31
 
 ### Added
