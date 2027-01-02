@@ -7,8 +7,8 @@ authors:
     given-names: "Ulises Jeremias"
     alias: "ulises-jeremias"
   - name: "Vlang Science Contributors"
-version: 0.3.0
-date-released: 2026-12-31
+version: 0.3.1
+date-released: 2027-01-02
 license: MIT
 repository-code: "https://github.com/vlang-science/vdl"
 url: "https://vlang-science.github.io/vdl/"
